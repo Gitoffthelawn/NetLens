@@ -26,6 +26,7 @@
   const socketRows = new Map();           
   // Placeholder rows for requests still streaming, keyed by id:startedAt.
   const pendingRows = new Map();
+  const endpoints = new Map();
   let sessions = [];
   let paused = false;
   let pulseTimer = null;
@@ -34,28 +35,82 @@
   // stacking. Fullscreen isn't part of this group — it's a full overlay.
   const slidePanels = [];
 
-  // Toolbar buttons that are off by default: a Settings checkbox decides
-  // whether they even show. Turning one off also closes its panel, but never
-  // hides the checkbox itself — that would be the only way to turn it back on.
-  function wireToolbarToggle(btn, checkboxEl, storageKey, onHide) {
-    if (!btn) return;
-    const apply = (show) => {
-      btn.hidden = !show;
-      if (!show && onHide) onHide();
+  document.getElementById('version').textContent = `v${chrome.runtime.getManifest().version}`;
+
+  const TOOLBAR_ITEMS = [
+    { key: 'reveal', label: 'Reveal API source', sel: '#revealBtn', panel: 'revealPanel', def: true },
+    { key: 'inspect', label: 'Element inspector', sel: '#inspectBtn', panel: 'inspectPanel', def: true },
+    { key: 'palette', label: 'Page styles', sel: '#paletteBtn', panel: 'palettePanel', def: true },
+    { key: 'diag', label: 'Diagnostics', sel: '#diagBtn', panel: 'diagPanel', def: false },
+    { key: 'history', label: 'Saved sessions', sel: '#historyBtn', panel: 'historyPanel', def: true },
+    { key: 'count', label: 'Request count', sel: '.statusbar', def: true },
+    { key: 'scopes', label: 'Scope tabs', sel: '.filterbar .scope-group', def: true },
+  ];
+  const toolbarDefaults = () => Object.fromEntries(TOOLBAR_ITEMS.map((i) => [i.key, i.def]));
+
+  function wireToolbarSettings() {
+    const itemsEl = document.getElementById('setToolbarItems');
+    const minimalEl = document.getElementById('setMinimal');
+    if (!itemsEl || !minimalEl) return () => {};
+    let state = toolbarDefaults();
+    const boxes = new Map();
+
+    const apply = () => {
+      for (const item of TOOLBAR_ITEMS) {
+        const show = !!state[item.key];
+        boxes.get(item.key).checked = show;
+        const el = document.querySelector(item.sel);
+        if (el) el.hidden = !show;
+        if (show) continue;
+        const panel = item.panel && document.getElementById(item.panel);
+        if (panel && !panel.hidden) document.getElementById(`${item.panel}Close`)?.click();
+        if (item.key === 'scopes' && currentScope !== 'all') {
+          scopeBtns.find((b) => b.dataset.scope === 'all')?.click();
+        }
+      }
+      minimalEl.checked = TOOLBAR_ITEMS.every((i) => !state[i.key]);
     };
-    if (!checkboxEl) return;
-    checkboxEl.addEventListener('change', () => {
-      apply(checkboxEl.checked);
-      chrome.storage.local.set({ [storageKey]: checkboxEl.checked });
+    const save = (next) => {
+      state = next;
+      apply();
+      chrome.storage.local.set({ netlensToolbar: state });
+    };
+
+    for (const item of TOOLBAR_ITEMS) {
+      const row = document.createElement('label');
+      row.className = 'set-row';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      const text = document.createElement('span');
+      text.textContent = item.label;
+      row.append(box, text);
+      itemsEl.appendChild(row);
+      boxes.set(item.key, box);
+      box.addEventListener('change', () => save({ ...state, [item.key]: box.checked }));
+    }
+    minimalEl.addEventListener('change', () => {
+      save(minimalEl.checked
+        ? Object.fromEntries(TOOLBAR_ITEMS.map((i) => [i.key, false]))
+        : toolbarDefaults());
     });
+
     try {
-      chrome.storage.local.get([storageKey], (res) => {
-        const show = !!(res && res[storageKey]);
-        checkboxEl.checked = show;
-        apply(show);
+      chrome.storage.local.get(['netlensToolbar', 'netlensShowDiag'], (res) => {
+        const saved = res && res.netlensToolbar;
+        if (saved) {
+          for (const item of TOOLBAR_ITEMS) {
+            if (typeof saved[item.key] === 'boolean') state[item.key] = saved[item.key];
+          }
+        } else {
+          state.diag = !!(res && res.netlensShowDiag);
+        }
+        apply();
       });
     } catch {}
+
+    return () => save(toolbarDefaults());
   }
+  const resetToolbar = wireToolbarSettings();
 
   function buildSeparatorContent(el, url, timestamp, isCurrent = true) {
     el.textContent = '';
@@ -117,7 +172,7 @@
       const u = new URL(url);
       const decodedParams = [];
       for (const [key, val] of u.searchParams.entries()) {
-        const decoded = tryDecodeStructure(val, customDecoders);
+        const decoded = tryDecodeStructure(val, customDecoders, url);
         if (decoded) {
           decodedParams.push({ key, method: decoded.method, value: decoded.value });
         }
@@ -126,7 +181,7 @@
       const segments = u.pathname.split('/').filter(Boolean);
       const decodedSegments = [];
       for (let i = 0; i < segments.length; i++) {
-        const decoded = tryDecodeStructure(segments[i], customDecoders);
+        const decoded = tryDecodeStructure(segments[i], customDecoders, url);
         if (decoded) {
           decodedSegments.push({ key: `Path Segment [${i}]`, method: decoded.method, value: decoded.value });
         }
@@ -175,6 +230,7 @@
     // registered — new frames would append to the old page's connection.
     socketRows.clear();
     pendingRows.clear();
+    endpoints.clear();
 
     if (sessions.length > 0) {
       const current = sessions[sessions.length - 1];
@@ -249,12 +305,13 @@
   }
 
   // ------------------------------------------------------- decoder registry
-  // Pure decode logic (decodeText, DECODER_STEPS, tryDecode, tryDecodeStructure,
+  // Pure decode logic (DECODER_STEPS, tryDecode, tryDecodeStructure,
   // hasDecodableData, ...) lives in decoders.js, loaded before this file.
   // customDecoders stays here — it's UI-owned state (chrome.storage-backed,
   // edited by the decoder-manager panel) — and is passed into those pure
   // functions as an explicit argument at each call site.
   let customDecoders = [];
+  let rulesVersion = 0;
   try {
     chrome.storage.local.get(['netlensCustomDecoders'], (res) => {
       if (res && Array.isArray(res.netlensCustomDecoders)) customDecoders = res.netlensCustomDecoders;
@@ -263,6 +320,7 @@
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes.netlensCustomDecoders) {
         customDecoders = changes.netlensCustomDecoders.newValue || [];
+        rulesVersion++;
       }
     });
   } catch {}
@@ -435,6 +493,26 @@
     });
   }
 
+  const themeEl = document.getElementById('setTheme');
+  const applyTheme = (t) => {
+    if (t === 'light' || t === 'dark') {
+      document.documentElement.dataset.theme = t;
+      localStorage.setItem('netlensTheme', t);
+    } else {
+      delete document.documentElement.dataset.theme;
+      localStorage.removeItem('netlensTheme');
+    }
+  };
+  if (themeEl) {
+    themeEl.value = document.documentElement.dataset.theme || 'system';
+    themeEl.addEventListener('change', () => applyTheme(themeEl.value));
+    window.addEventListener('storage', (e) => {
+      if (e.key !== 'netlensTheme') return;
+      applyTheme(e.newValue);
+      themeEl.value = e.newValue || 'system';
+    });
+  }
+
   const maxBodyEl = document.getElementById('setMaxBody');
   const maxBodyWarnEl = document.getElementById('setMaxBodyWarn');
   if (maxBodyEl) {
@@ -456,6 +534,7 @@
     token: document.getElementById('setMcpToken'),
     port: document.getElementById('setMcpPort'),
     replay: document.getElementById('setMcpReplay'),
+    override: document.getElementById('setMcpOverride'),
     status: document.getElementById('setMcpStatus'),
     servers: document.getElementById('setMcpServers'),
   };
@@ -486,6 +565,7 @@
         token: mcpEls.token.value.trim(),
         port: Number(mcpEls.port.value) || 17373,
         allowReplay: mcpEls.replay.checked,
+        allowOverride: mcpEls.override.checked,
       };
       chrome.storage.local.set({ netlensMcp: mcpSettings });
     };
@@ -496,6 +576,7 @@
         mcpEls.token.value = mcpSettings.token || '';
         mcpEls.port.value = String(mcpSettings.port || 17373);
         mcpEls.replay.checked = !!mcpSettings.allowReplay;
+        mcpEls.override.checked = !!mcpSettings.allowOverride;
       });
       chrome.runtime.sendMessage({ type: 'netlens:mcp:getStatus' }, (res) => {
         if (!chrome.runtime.lastError && res) showMcpStatus(res);
@@ -506,6 +587,7 @@
     });
     mcpEls.enabled.addEventListener('change', saveMcp);
     mcpEls.replay.addEventListener('change', saveMcp);
+    mcpEls.override.addEventListener('change', saveMcp);
     // 'change', not 'input': each save restarts the connection.
     mcpEls.token.addEventListener('change', saveMcp);
     mcpEls.port.addEventListener('change', saveMcp);
@@ -557,9 +639,14 @@
     toastSettings = normalizeToastSettings(null);
     saveSettings({});
     saveShortcuts(normalizeShortcuts(null));
+    resetToolbar();
     if (captureAllLogsEl) {
       captureAllLogsEl.checked = true;
       chrome.storage.local.set({ netlensCaptureAllLogs: true });
+    }
+    if (themeEl) {
+      themeEl.value = 'system';
+      applyTheme('system');
     }
     if (maxBodyEl) {
       maxBodyEl.value = '204800';
@@ -622,79 +709,120 @@
     });
   }
 
+  const CONFIDENCE_INFO = {
+    rule: { prefix: 'Rule: ', title: 'Decoded by one of your rules' },
+    json: { prefix: '', title: 'Auto-detected: decodes to valid JSON' },
+    text: { prefix: 'Possibly ', title: 'Auto-detected guess: decodes to readable text, which can be a coincidence' },
+  };
+
+  function methodBadge(method, confidence) {
+    const span = document.createElement('span');
+    span.className = 'decoded-method-label';
+    const info = CONFIDENCE_INFO[confidence];
+    if (info) {
+      span.classList.add(`conf-${confidence}`);
+      span.title = info.title;
+    }
+    span.textContent = `${info ? info.prefix : ''}${method}`;
+    return span;
+  }
+
+  function suggestedMatch(url) {
+    try {
+      const u = new URL(url);
+      const first = u.pathname.split('/').filter(Boolean)[0];
+      return first ? `${u.host}/${first}/*` : `${u.host}/*`;
+    } catch { return ''; }
+  }
+
+  function saveAsRuleButton(result, url, sample) {
+    if (!result || result.confidence === 'rule' || !Array.isArray(result.steps) || !result.steps.length) return null;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mini-btn decoded-save-rule';
+    btn.textContent = 'Save as rule';
+    btn.title = 'Always decode this site with these steps';
+    btn.addEventListener('click', () => {
+      let host = '';
+      try { host = new URL(url).host; } catch {}
+      openRuleEditor({ name: host ? `${host} decoder` : '', match: suggestedMatch(url), type: 'chain', steps: result.steps }, sample);
+    });
+    return btn;
+  }
+
+  function decodedHeading(item, url) {
+    const wrap = document.createElement('span');
+    wrap.className = 'decoded-heading';
+    if (item.method && item.method !== 'JSON Structure') wrap.appendChild(methodBadge(item.method, item.confidence));
+    const save = saveAsRuleButton(item, url, item.raw);
+    if (save) wrap.appendChild(save);
+    return wrap;
+  }
+
   function renderDecoded(container, d) {
     container.textContent = '';
     const decodedSections = [];
+    const url = d.url;
+    const decode = (raw, key) => {
+      const decoded = tryDecodeStructure(raw, customDecoders, url);
+      return decoded && { key, raw, method: decoded.method, value: decoded.value, confidence: decoded.confidence, steps: decoded.steps };
+    };
+
+    const fnRules = rulesFor(customDecoders, url).filter(r => r.type === 'function' && (r.match || '').trim());
+    if (fnRules.length) {
+      const host = document.createElement('div');
+      container.appendChild(host);
+      renderFunctionRules(host, d, fnRules);
+    }
 
     try {
-      const u = new URL(d.url);
-      
-      const params = Array.from(u.searchParams.entries());
+      const u = new URL(url);
       const decodedParams = [];
-      for (const [key, val] of params) {
-        const decoded = tryDecodeStructure(val, customDecoders);
-        if (decoded) {
-          decodedParams.push({ key, method: decoded.method, value: decoded.value });
-        }
+      for (const [key, val] of u.searchParams.entries()) {
+        const item = decode(val, key);
+        if (item) decodedParams.push(item);
       }
-      if (decodedParams.length > 0) {
-        decodedSections.push({ title: 'Query Parameters', items: decodedParams });
-      }
+      if (decodedParams.length) decodedSections.push({ title: 'Query Parameters', items: decodedParams });
 
       const segments = u.pathname.split('/').filter(Boolean);
       const decodedSegments = [];
       for (let i = 0; i < segments.length; i++) {
-        const decoded = tryDecodeStructure(segments[i], customDecoders);
-        if (decoded) {
-          decodedSegments.push({ key: `Path Segment [${i}]`, method: decoded.method, value: decoded.value });
-        }
+        const item = decode(segments[i], `Path Segment [${i}]`);
+        if (item) decodedSegments.push(item);
       }
-      if (decodedSegments.length > 0) {
-        decodedSections.push({ title: 'URL Path Segments', items: decodedSegments });
-      }
+      if (decodedSegments.length) decodedSections.push({ title: 'URL Path Segments', items: decodedSegments });
     } catch {}
 
     if (d.requestBody) {
-      const decoded = tryDecodeStructure(d.requestBody, customDecoders);
-      if (decoded) {
-        decodedSections.push({
-          title: 'Request Body',
-          items: [{ key: 'Body', method: decoded.method, value: decoded.value }]
-        });
-      }
+      const item = decode(d.requestBody, 'Body');
+      if (item) decodedSections.push({ title: 'Request Body', items: [item] });
     }
-
     if (d.responseBody) {
-      const decoded = tryDecodeStructure(d.responseBody, customDecoders);
-      if (decoded) {
-        decodedSections.push({
-          title: 'Response Body',
-          items: [{ key: 'Body', method: decoded.method, value: decoded.value }]
-        });
-      }
+      const item = decode(d.responseBody, 'Body');
+      if (item) decodedSections.push({ title: 'Response Body', items: [item] });
     }
 
     const decodedHeaders = [];
-    const checkHeaders = (headers, type) => {
+    for (const [headers, type] of [[d.requestHeaders, 'Request'], [d.responseHeaders, 'Response']]) {
       for (const [k, v] of Object.entries(headers || {})) {
-        const decoded = tryDecodeStructure(v, customDecoders);
-        if (decoded) {
-          decodedHeaders.push({ key: `${type}: ${k}`, method: decoded.method, value: decoded.value });
-        }
+        const item = decode(v, `${type}: ${k}`);
+        if (item) decodedHeaders.push(item);
       }
-    };
-    checkHeaders(d.requestHeaders, 'Request');
-    checkHeaders(d.responseHeaders, 'Response');
-    if (decodedHeaders.length > 0) {
-      decodedSections.push({ title: 'Headers', items: decodedHeaders });
     }
+    if (decodedHeaders.length) decodedSections.push({ title: 'Headers', items: decodedHeaders });
 
-    if (decodedSections.length === 0) {
+    if (!decodedSections.length && !fnRules.length) {
       const note = document.createElement('div');
       note.className = 'note';
-      note.textContent = 'No encoded data detected.';
+      note.textContent = 'No encoded data detected. Paste a value below to try it by hand.';
       container.appendChild(note);
     }
+
+    const toRenderable = (value) => {
+      if (typeof value !== 'string') return value;
+      const p = parseBody(value);
+      return (p && typeof p === 'object') ? p : value;
+    };
 
     for (const sec of decodedSections) {
       const secTitle = document.createElement('div');
@@ -703,84 +831,80 @@
 
       if (sec.items.length === 1 && sec.items[0].key === 'Body') {
         const item = sec.items[0];
-        if (item.method && item.method !== 'JSON Structure') {
-          const methodSpan = document.createElement('span');
-          methodSpan.className = 'decoded-method-label';
-          methodSpan.style.marginTop = '0';
-          methodSpan.style.marginLeft = '8px';
-          methodSpan.textContent = item.method;
-          secTitle.appendChild(methodSpan);
-        }
-        container.appendChild(secTitle);
-
-        if (typeof item.value === 'object' && item.value !== null) {
-          const tree = document.createElement('div');
-          tree.className = 'jtree';
-          const root = jsonNode(null, item.value, true);
-          if (root.tagName === 'DETAILS') root.open = true;
-          tree.appendChild(root);
-          container.appendChild(tree);
-        } else {
-          const pre = document.createElement('pre');
-          pre.className = 'raw';
-          pre.textContent = String(item.value);
-          container.appendChild(pre);
-        }
+        secTitle.appendChild(decodedHeading(item, url));
+        container.append(secTitle, renderValueNode(toRenderable(item.value)));
         continue;
       }
 
       container.appendChild(secTitle);
-
       const table = document.createElement('table');
       table.className = 'kv decoded-table';
-
       for (const item of sec.items) {
         const tr = document.createElement('tr');
-        
         const tdKey = document.createElement('td');
         tdKey.className = 'decoded-key-cell';
         const keySpan = document.createElement('span');
         keySpan.textContent = item.key;
-        tdKey.appendChild(keySpan);
-
-        if (item.method && item.method !== 'JSON Structure') {
-          const methodSpan = document.createElement('span');
-          methodSpan.className = 'decoded-method-label';
-          methodSpan.textContent = item.method;
-          tdKey.append(document.createElement('br'), methodSpan);
-        }
-
+        tdKey.append(keySpan, decodedHeading(item, url));
         const tdVal = document.createElement('td');
         tdVal.className = 'decoded-val-cell';
-        
-        if (typeof item.value === 'object' && item.value !== null) {
-          const tree = document.createElement('div');
-          tree.className = 'jtree';
-          const root = jsonNode(null, item.value, true);
-          if (root.tagName === 'DETAILS') root.open = true;
-          tree.appendChild(root);
-          tdVal.appendChild(tree);
-        } else {
-          const pre = document.createElement('pre');
-          pre.className = 'raw';
-          pre.textContent = String(item.value);
-          tdVal.appendChild(pre);
-        }
-        
+        tdVal.appendChild(renderValueNode(toRenderable(item.value)));
         tr.append(tdKey, tdVal);
         table.appendChild(tr);
       }
       container.appendChild(table);
     }
 
-    appendManualDecodePanel(container);
+    appendManualDecodePanel(container, d);
   }
 
-  function appendManualDecodePanel(container) {
+  async function renderFunctionRules(host, d, rules) {
+    const inputs = [];
+    if (d.responseBody) inputs.push(['Response Body', d.responseBody]);
+    if (d.requestBody) inputs.push(['Request Body', d.requestBody]);
+    try {
+      for (const [k, v] of new URL(d.url).searchParams.entries()) inputs.push([`Query: ${k}`, v]);
+    } catch {}
+
+    for (const rule of rules) {
+      const title = document.createElement('div');
+      title.className = 'decoded-section-title';
+      title.textContent = 'Your rule';
+      title.appendChild(methodBadge(rule.name, 'rule'));
+      const body = document.createElement('div');
+      const status = document.createElement('div');
+      status.className = 'note';
+      status.textContent = 'Running…';
+      body.appendChild(status);
+      host.append(title, body);
+
+      let hits = 0;
+      for (const [label, raw] of inputs) {
+        const input = unwrapJsonString(raw);
+        let result;
+        try { result = await runCustomFunction(rule.code, input); } catch (err) {
+          status.className = 'manual-error';
+          status.textContent = `Rule failed: ${err.message || err}`;
+          hits = -1;
+          break;
+        }
+        if (!isUsefulResult(result, input)) continue;
+        hits++;
+        const where = document.createElement('div');
+        where.className = 'decoded-rule-source';
+        where.textContent = label;
+        body.append(where, renderValueNode(result));
+      }
+      if (hits === 0) status.textContent = 'This rule matched the URL but produced nothing for this request.';
+      else if (hits > 0) status.remove();
+    }
+  }
+
+  function appendManualDecodePanel(container, d) {
     const details = document.createElement('details');
     details.className = 'manual-decode';
     const summary = document.createElement('summary');
-    summary.textContent = 'Manual Decode';
+    summary.textContent = 'Decode a value by hand';
     details.appendChild(summary);
 
     const inner = document.createElement('div');
@@ -789,24 +913,42 @@
     const textarea = document.createElement('textarea');
     textarea.className = 'manual-input';
     textarea.placeholder = 'Paste a value to decode…';
+    textarea.spellcheck = false;
 
     const controls = document.createElement('div');
     controls.className = 'manual-controls';
 
     const select = document.createElement('select');
     select.className = 'manual-select';
-    for (const step of DECODER_STEPS) {
-      const opt = document.createElement('option');
-      opt.value = `builtin:${step.id}`;
-      opt.textContent = step.label;
-      select.appendChild(opt);
+    select.setAttribute('aria-label', 'Decoder');
+    select.add(new Option('Auto detect', 'auto:'));
+    const stepGroup = document.createElement('optgroup');
+    stepGroup.label = 'Single step';
+    for (const step of DECODER_STEPS) stepGroup.appendChild(new Option(step.label, `builtin:${step.id}`));
+    select.appendChild(stepGroup);
+    if (customDecoders.length) {
+      const ruleGroup = document.createElement('optgroup');
+      ruleGroup.label = 'Your rules';
+      for (const cd of customDecoders) ruleGroup.appendChild(new Option(cd.name, `custom:${cd.id}`));
+      select.appendChild(ruleGroup);
     }
-    for (const cd of customDecoders) {
-      const opt = document.createElement('option');
-      opt.value = `custom:${cd.id}`;
-      opt.textContent = `${cd.name} (custom)`;
-      select.appendChild(opt);
-    }
+
+    const argInput = document.createElement('input');
+    argInput.type = 'number';
+    argInput.className = 'decoder-arg';
+    argInput.hidden = true;
+    select.addEventListener('change', () => {
+      const [kind, id] = select.value.split(':');
+      const step = kind === 'builtin' && DECODER_STEP_MAP[id];
+      argInput.hidden = !(step && step.arg);
+      if (step && step.arg) {
+        argInput.min = step.arg.min;
+        argInput.max = step.arg.max;
+        argInput.value = step.arg.def;
+        argInput.setAttribute('aria-label', step.arg.label);
+        argInput.title = step.arg.label;
+      }
+    });
 
     const runBtn = document.createElement('button');
     runBtn.type = 'button';
@@ -815,42 +957,43 @@
 
     const output = document.createElement('div');
     output.className = 'manual-output';
+    output.setAttribute('aria-live', 'polite');
 
     runBtn.addEventListener('click', async () => {
-      const val = textarea.value;
-      if (!val) return;
+      const raw = textarea.value.trim();
+      if (!raw) return;
+      const val = unwrapJsonString(raw);
       output.textContent = '';
       const [kind, id] = select.value.split(':');
       runBtn.disabled = true;
       try {
         let result;
-        if (kind === 'builtin') {
-          result = DECODER_STEP_MAP[id].fn(val);
-          if (result == null) throw new Error('Decoder produced no output for this input.');
+        if (kind === 'auto') {
+          const found = tryDecodeStructure(val, customDecoders, d && d.url);
+          if (!found) throw new Error('Nothing recognised. If this site uses its own scheme, add a rule for it.');
+          const head = document.createElement('div');
+          head.className = 'decoded-heading';
+          head.appendChild(methodBadge(found.method, found.confidence));
+          const save = saveAsRuleButton(found, d && d.url, raw);
+          if (save) head.appendChild(save);
+          output.appendChild(head);
+          result = found.value;
+        } else if (kind === 'builtin') {
+          const step = DECODER_STEP_MAP[id];
+          result = runChainDecoder([step.arg ? `${id}:${argInput.value}` : id], val);
+          if (!isUsefulResult(result, val)) throw new Error(`${step.label} produced nothing for this input.`);
         } else {
           const cd = customDecoders.find(c => c.id === id);
-          if (!cd) throw new Error('Decoder not found.');
+          if (!cd) throw new Error('Rule not found.');
           if (cd.type === 'function') {
             runBtn.textContent = 'Decoding…';
             result = await runCustomFunction(cd.code, val);
           } else {
             result = runChainDecoder(cd.steps, val);
-            if (result == null) throw new Error('Chain produced no output for this input.');
           }
+          if (!isUsefulResult(result, val)) throw new Error(`"${cd.name}" produced nothing for this input.`);
         }
-        if (typeof result === 'object' && result !== null) {
-          const tree = document.createElement('div');
-          tree.className = 'jtree';
-          const root = jsonNode(null, result, true);
-          if (root.tagName === 'DETAILS') root.open = true;
-          tree.appendChild(root);
-          output.appendChild(tree);
-        } else {
-          const pre = document.createElement('pre');
-          pre.className = 'raw';
-          pre.textContent = String(result);
-          output.appendChild(pre);
-        }
+        output.appendChild(renderValueNode(result));
       } catch (err) {
         const errEl = document.createElement('div');
         errEl.className = 'manual-error';
@@ -862,7 +1005,7 @@
       }
     });
 
-    controls.append(select, runBtn);
+    controls.append(select, argInput, runBtn);
     inner.append(textarea, controls, output);
     details.appendChild(inner);
     container.appendChild(details);
@@ -923,11 +1066,9 @@
           sum.appendChild(k);
         }
         
-        const badge = document.createElement('span');
-        badge.className = 'decoded-method-label';
+        const badge = methodBadge(value.method, value.confidence);
         badge.style.marginTop = '0';
         badge.style.marginLeft = '6px';
-        badge.textContent = value.method;
         sum.appendChild(badge);
         det.appendChild(sum);
         
@@ -939,7 +1080,8 @@
       const keys = isArr ? value : Object.keys(value);
       const det = document.createElement('details');
 
-      const shouldOpen = forceOpen || (targetPath && (
+      const isRoot = currentPath === '';
+      const shouldOpen = isRoot || forceOpen || (targetPath && (
         targetPath === path ||
         targetPath.startsWith(path + '.') ||
         targetPath.startsWith(path + '[')
@@ -960,10 +1102,26 @@
       sum.appendChild(hint);
       det.appendChild(sum);
 
-      const children = isArr ? value.map((v, i) => [i, v]) : Object.entries(value);
-      for (const [k, v] of children) {
-        const childPath = path ? (isArr ? `${path}[${k}]` : `${path}.${k}`) : (isArr ? `[${k}]` : String(k));
-        det.appendChild(jsonNode(String(k), v, forceOpen, targetPath, childPath));
+      let rendered = false;
+      const renderChildren = () => {
+        if (rendered) return;
+        rendered = true;
+        delete det.__value;
+        const children = isArr ? value.map((v, i) => [i, v]) : Object.entries(value);
+        for (const [k, v] of children) {
+          const childPath = path ? (isArr ? `${path}[${k}]` : `${path}.${k}`) : (isArr ? `[${k}]` : String(k));
+          det.appendChild(jsonNode(String(k), v, forceOpen, targetPath, childPath));
+        }
+      };
+
+      if (shouldOpen) {
+        renderChildren();
+      } else {
+        det.__value = value;
+        det.__expand = () => { det.open = true; renderChildren(); };
+        det.addEventListener('toggle', () => {
+          if (det.open) renderChildren();
+        });
       }
       return det;
     }
@@ -989,12 +1147,20 @@
     return div;
   }
 
-  function renderBody(container, text, truncated, targetPath = null) {
+  function renderBody(container, text, truncated, targetPath = null, responseSize = null) {
     container.textContent = '';
     if (truncated) {
       const note = document.createElement('div');
       note.className = 'trunc-note';
-      note.textContent = '⚠ Body truncated (capture limit reached, see Settings)';
+      const captured = typeof text === 'string' && text.length > 0 ? fmtSize(text.length) : null;
+      const total = responseSize ? fmtSize(responseSize) : null;
+      if (captured && total && captured !== total) {
+        note.textContent = `⚠ Body truncated: captured ${captured} of ${total} (capture limit reached, see Settings)`;
+      } else if (total) {
+        note.textContent = `⚠ Body truncated: ${total} total (capture limit reached, see Settings)`;
+      } else {
+        note.textContent = '⚠ Body truncated (capture limit reached, see Settings)';
+      }
       container.appendChild(note);
     }
     if (text == null || text === '') {
@@ -1028,6 +1194,7 @@
         rawPre.hidden = showingRaw;
         tree.hidden = !showingRaw;
         toggleBtn.textContent = showingRaw ? 'Raw' : 'Pretty';
+        refreshSearchIn(toggleBtn);
       });
 
       container.append(toggleBtn, tree, rawPre);
@@ -1133,14 +1300,10 @@
   // --------------------------------------------------------------- search
   function bodyHay(d) {
     if (d.__bodyHay !== undefined) return d.__bodyHay;
-    let hay = '';
-    if (d.kind === 'log') {
-      hay = `${d.message || ''}\n${d.stack || ''}`;
-    } else {
-      if (typeof d.requestBody === 'string') hay += d.requestBody;
-      if (typeof d.responseBody === 'string') hay += '\n' + d.responseBody;
-    }
-    d.__bodyHay = hay.slice(0, BODY_SEARCH_CAP).toLowerCase();
+    const low = (s) => (typeof s === 'string' ? s.slice(0, BODY_SEARCH_CAP).toLowerCase() : '');
+    d.__bodyHay = d.kind === 'log'
+      ? { log: low(`${d.message || ''}\n${d.stack || ''}`) }
+      : { response: low(d.responseBody), payload: low(d.requestBody) };
     return d.__bodyHay;
   }
 
@@ -1155,8 +1318,7 @@
           built = true;
           buildDetailFn();
         }
-        const q = filterEl.value.trim().toLowerCase();
-        if (q) highlightMatches(detail, q, true);
+        searchDetail(detail, filterEl.value.trim().toLowerCase(), true);
       }
     };
     head.addEventListener('click', toggle);
@@ -1308,9 +1470,197 @@
     wrap.addEventListener('toggle', () => {
       if (!wrap.open || built) return;
       built = true;
-      renderBody(body, prettyJson(text) || text, d.truncated);
+      renderBody(body, prettyJson(text) || text, d.truncated, null, d.size);
     });
     return wrap;
+  }
+
+  const MAX_STREAM_EVENT_ROWS = 500;
+  const fmtOffset = (t) => (t == null ? '' : `+${fmtDuration(t)}`);
+
+  function buildStreamEventEl(e) {
+    const wrap = document.createElement('details');
+    wrap.className = 'frame frame-recv';
+    const sum = document.createElement('summary');
+    const time = document.createElement('span');
+    time.className = 'frame-time';
+    time.textContent = `#${e.index + 1} ${fmtOffset(e.t)}`;
+    const preview = document.createElement('span');
+    preview.className = 'frame-preview';
+    preview.textContent = (e.type !== 'message' ? `[${e.type}] ` : '') + e.data.replace(/\s+/g, ' ').slice(0, 300);
+    sum.append(time, preview);
+    const body = document.createElement('div');
+    body.className = 'frame-body';
+    wrap.append(sum, body);
+    let built = false;
+    wrap.addEventListener('toggle', () => {
+      if (!wrap.open || built) return;
+      built = true;
+      renderBody(body, prettyJson(e.data) || e.data, false, null, e.data.length);
+    });
+    return wrap;
+  }
+
+  function streamSection(title, meta) {
+    const section = document.createElement('div');
+    section.className = 'stream-section';
+    const head = document.createElement('div');
+    head.className = 'stream-head';
+    const name = document.createElement('span');
+    name.className = 'stream-title';
+    name.textContent = title;
+    head.appendChild(name);
+    if (meta) {
+      const m = document.createElement('span');
+      m.className = 'stream-meta';
+      m.textContent = meta;
+      head.appendChild(m);
+    }
+    section.appendChild(head);
+    return { section, head };
+  }
+
+  function buildGroupTable(c) {
+    const table = document.createElement('table');
+    table.className = 'stream-groups';
+    const headRow = table.insertRow();
+    for (const label of [c.groupBy, 'items', 'events', 'first', 'last']) {
+      const th = document.createElement('th');
+      th.textContent = label;
+      headRow.appendChild(th);
+    }
+    for (const g of c.groups) {
+      const tr = table.insertRow();
+      for (const v of [g.value, g.count, g.events, fmtOffset(g.firstT), fmtOffset(g.lastT)]) {
+        tr.insertCell().textContent = String(v);
+      }
+    }
+    return table;
+  }
+
+  function renderStreamShape(container, d, parsed, shape) {
+    container.textContent = '';
+    const done = !d.pending;
+    const bits = [parsed.format.toUpperCase(), `${parsed.events.length}${parsed.overflow ? '+' : ''} events`];
+    if (shape.timing) {
+      bits.push(`first ${fmtOffset(shape.timing.first)}`, `last ${fmtOffset(shape.timing.last)}`);
+      if (shape.timing.maxGapAfter != null && shape.timing.maxGap > 0) {
+        bits.push(`longest gap ${fmtDuration(shape.timing.maxGap)} after #${shape.timing.maxGapAfter + 1}`);
+      }
+    }
+    bits.push(done ? (d.streamError ? `ended early: ${d.streamError}` : 'complete') : 'streaming…');
+    const summary = document.createElement('div');
+    summary.className = 'stream-summary';
+    summary.textContent = bits.join(' · ');
+    container.appendChild(summary);
+
+    const types = Object.entries(shape.types);
+    if (types.length > 1) {
+      const chips = document.createElement('div');
+      chips.className = 'stream-types';
+      for (const [type, n] of types) {
+        const chip = document.createElement('span');
+        chip.className = 'stream-chip';
+        chip.textContent = `${type} ×${n}`;
+        chips.appendChild(chip);
+      }
+      container.appendChild(chips);
+    }
+
+    if (d.truncated) {
+      const note = document.createElement('div');
+      note.className = 'trunc-note';
+      note.textContent = `⚠ Stream passed the body capture limit after ${fmtSize(d.responseBody.length)}; later events are not parsed.`;
+      container.appendChild(note);
+    }
+
+    const texts = parsed.format === 'text' && d.responseBody
+      ? [{ path: 'raw text', mode: 'raw', count: 1, text: d.responseBody }]
+      : shape.texts;
+    for (const t of texts) {
+      const { section, head } = streamSection('Output', `${t.path} · ${t.count} ${t.mode === 'snapshot' ? 'snapshots' : 'pieces'}`);
+      addCopyButton(head, t.text, 'Copy');
+      const pre = document.createElement('pre');
+      pre.className = 'stream-output';
+      pre.textContent = t.text;
+      section.appendChild(pre);
+      container.appendChild(section);
+    }
+
+    for (const c of shape.collections.slice(0, 2)) {
+      const meta = [`${c.total} items from ${c.events} events`];
+      if (c.keyField) meta.push(`unique by ${c.keyField}: ${c.unique}${c.duplicates ? ` (${c.duplicates} duplicates)` : ''}`);
+      const { section, head } = streamSection(`Merged · ${c.path}`, meta.join(' · '));
+      addCopyButton(head, () => JSON.stringify(c.merged, null, 2), 'Copy JSON');
+      if (c.groups.length) section.appendChild(buildGroupTable(c));
+      const more = document.createElement('details');
+      more.className = 'stream-merged';
+      const sum = document.createElement('summary');
+      sum.textContent = `View ${c.merged.length} merged items`;
+      const body = document.createElement('div');
+      more.append(sum, body);
+      let built = false;
+      more.addEventListener('toggle', () => {
+        if (!more.open || built) return;
+        built = true;
+        renderBody(body, JSON.stringify(c.merged, null, 2), false);
+      });
+      section.appendChild(more);
+      container.appendChild(section);
+    }
+  }
+
+  function renderStream(target, d) {
+    let view = target.__streamView;
+    if (!view || !target.contains(view.root)) {
+      target.textContent = '';
+      const root = document.createElement('div');
+      root.className = 'stream-view';
+      const shapeEl = document.createElement('div');
+      const { section, head } = streamSection('Events');
+      const eventsEl = document.createElement('div');
+      eventsEl.className = 'frames stream-events';
+      section.appendChild(eventsEl);
+      root.append(shapeEl, section);
+      target.appendChild(root);
+      view = target.__streamView = { root, shapeEl, eventsEl, eventsHead: head, rendered: 0 };
+    }
+    const parsed = parseStream(d.responseBody || '', { timeline: d.streamTimeline, done: !d.pending });
+    renderStreamShape(view.shapeEl, d, parsed, inferShape(parsed.events));
+
+    const atBottom = view.eventsEl.scrollTop + view.eventsEl.clientHeight >= view.eventsEl.scrollHeight - 4;
+    const frag = document.createDocumentFragment();
+    for (let i = view.rendered; i < parsed.events.length; i++) frag.appendChild(buildStreamEventEl(parsed.events[i]));
+    view.rendered = parsed.events.length;
+    view.eventsEl.appendChild(frag);
+    while (view.eventsEl.children.length > MAX_STREAM_EVENT_ROWS) view.eventsEl.removeChild(view.eventsEl.firstChild);
+    if (atBottom) view.eventsEl.scrollTop = view.eventsEl.scrollHeight;
+  }
+
+  const dirtyStreams = new Set();
+  let streamRefreshTimer = null;
+
+  function refreshStreams() {
+    streamRefreshTimer = null;
+    for (const entry of dirtyStreams) {
+      const dur = entry.el.querySelector('.row-head .dur');
+      if (dur) dur.textContent = `streaming · ${fmtSize(entry.data.responseSize) || '0 B'}`;
+      if (entry.data.__streamLive) entry.data.__streamLive();
+    }
+    dirtyStreams.clear();
+  }
+
+  function applyStreamChunk(d) {
+    const entry = pendingRows.get(`${d.id}:${d.startedAt}`);
+    if (!entry || !entry.data.streaming) return;
+    const data = entry.data;
+    data.responseBody = (data.responseBody || '') + d.text;
+    data.responseSize = data.responseBody.length;
+    if (!Array.isArray(data.streamTimeline)) data.streamTimeline = [];
+    data.streamTimeline.push(...d.marks);
+    delete data.__bodyHay;
+    dirtyStreams.add(entry);
+    if (!streamRefreshTimer) streamRefreshTimer = setTimeout(refreshStreams, 400);
   }
 
   function createSocketRow(d) {
@@ -1430,15 +1780,22 @@
 
     const status = document.createElement('span');
     status.className = 'status';
-    status.textContent = d.pending && !d.status ? '…' : d.failed || d.status === 0 ? 'ERR' : String(d.status);
+    status.textContent = d.pending && !d.status ? '…' : d.aborted ? 'CANCEL' : d.failed || d.status === 0 ? 'ERR' : String(d.status);
     if (d.statusText) status.title = d.statusText;
 
     const dur = document.createElement('span');
     dur.className = 'dur';
-    dur.textContent = d.pending ? 'pending' : fmtDuration(d.duration);
+    dur.textContent = d.streaming && d.pending ? `streaming · ${fmtSize(d.responseSize) || '0 B'}` : d.pending ? 'pending' : fmtDuration(d.duration);
     if (d.responseSize) dur.title = fmtSize(d.responseSize);
 
     head.append(method, path, status, dur);
+    if (d.overridden) {
+      const ovr = document.createElement('span');
+      ovr.className = 'ovr-tag';
+      ovr.textContent = 'OVR';
+      ovr.title = 'Response came from a NetLens override, not the server';
+      status.before(ovr);
+    }
     row.appendChild(head);
 
     const detail = document.createElement('div');
@@ -1474,23 +1831,36 @@
     body.className = 'tab-body';
 
     function renderView(name, target) {
-      if (name === 'Response') renderBody(target, d.responseBody, d.truncated, revealTargets.get(d));
-      else if (name === 'Payload') renderBody(target, d.requestBody, false);
+      if (name === 'Response') renderBody(target, d.responseBody, d.truncated, revealTargets.get(d), d.responseSize);
+      else if (name === 'Payload') renderBody(target, d.requestBody, d.requestBodyTruncated);
       else if (name === 'Headers') renderHeaders(target, d);
       else if (name === 'Decoded') renderDecoded(target, d);
+      else if (name === 'Stream') renderStream(target, d);
     }
 
-    const views = { Response: () => renderView('Response', body), Payload: () => renderView('Payload', body), Headers: () => renderView('Headers', body) };
-    if (hasDecodableData(d, customDecoders)) {
+    const isStream = isStreamEntry(d);
+    const views = {};
+    if (isStream) views.Stream = () => renderView('Stream', body);
+    Object.assign(views, { Response: () => renderView('Response', body), Payload: () => renderView('Payload', body), Headers: () => renderView('Headers', body) });
+    if (isStream && d.pending) {
+      d.__streamLive = () => {
+        if (activeName === 'Stream' && body.isConnected) renderView('Stream', body);
+      };
+    }
+    if (d.__hasDecoded === undefined || d.__decodedRulesVersion !== rulesVersion) {
+      d.__hasDecoded = hasDecodableData(d, customDecoders);
+      d.__decodedRulesVersion = rulesVersion;
+    }
+    if (d.__hasDecoded) {
       views.Decoded = () => renderView('Decoded', body);
     }
 
     const q = filterEl.value.trim().toLowerCase();
-    let defaultTab = 'Response';
+    let defaultTab = isStream ? 'Stream' : 'Response';
     if (q) {
       if (typeof d.responseBody === 'string' && d.responseBody.toLowerCase().includes(q)) {
         defaultTab = 'Response';
-      } else if (views.Decoded && bodyHay(d).includes(q)) {
+      } else if (views.Decoded && Object.values(bodyHay(d)).some(h => h.includes(q))) {
         defaultTab = 'Decoded';
       } else if (typeof d.requestBody === 'string' && d.requestBody.toLowerCase().includes(q)) {
         defaultTab = 'Payload';
@@ -1509,8 +1879,7 @@
         activeName = name;
         btn.classList.add('active');
         views[name]();
-        const currentQ = filterEl.value.trim().toLowerCase();
-        if (currentQ) highlightMatches(body, currentQ, true);
+        searchDetail(container.closest('.row-detail'), filterEl.value.trim().toLowerCase(), true);
       });
       tabs.appendChild(btn);
       if (name === defaultTab) { activeBtn = btn; }
@@ -1532,7 +1901,7 @@
       renderView(activeName, fullscreenBodyEl);
       const currentQ = filterEl.value.trim().toLowerCase();
       fullscreenSearchEl.value = currentQ;
-      if (currentQ) highlightMatches(fullscreenBodyEl, currentQ, true);
+      runFullscreenSearch();
       openSlidePanel(fullscreenPanel);
       fullscreenSearchEl.focus();
     });
@@ -1541,7 +1910,19 @@
     container.append(tabs, body);
     if (activeBtn) activeBtn.classList.add('active');
     views[activeName]();
-    if (q) highlightMatches(body, q, true);
+    tabs.__markHits = (query) => {
+      const re = query ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null;
+      const sources = {
+        Response: d.responseBody,
+        Stream: d.responseBody,
+        Payload: d.requestBody,
+        Headers: JSON.stringify([d.requestHeaders, d.responseHeaders]),
+      };
+      for (const btn of tabs.querySelectorAll('.tab')) {
+        const src = sources[btn.textContent];
+        btn.classList.toggle('has-hit', !!re && typeof src === 'string' && re.test(src));
+      }
+    };
 
     buildReplay(container, d);
   }
@@ -1637,7 +2018,7 @@
     out.className = 'tab-body';
     const views = {
       Diff: () => { out.textContent = ''; renderDiff(out, d.responseBody, res.responseBody); },
-      Response: () => renderBody(out, res.responseBody, res.truncated),
+      Response: () => renderBody(out, res.responseBody, res.truncated, null, res.responseSize),
       Headers: () => renderHeaders(out, res),
     };
     let active = null;
@@ -1656,6 +2037,225 @@
     }
     container.append(tabs, out);
     tabs.firstChild.click();
+  }
+
+  const OVERRIDE_SKIP_HEADERS = /^(content-length|content-encoding|transfer-encoding|set-cookie)$/i;
+
+  function buildOverride(d, target) {
+    const box = document.createElement('section');
+    box.className = 'ovr';
+
+    const head = document.createElement('div');
+    head.className = 'ovr-head';
+    const title = document.createElement('span');
+    title.className = 'ovr-title';
+    title.textContent = 'Response override';
+    const badge = document.createElement('span');
+    badge.className = 'ovr-badge';
+    badge.hidden = true;
+    head.append(title, badge);
+
+    const desc = document.createElement('p');
+    desc.className = 'ovr-desc';
+    desc.textContent = 'The page receives this instead of the server response for the method + URL above, and fetch calls never reach the server. Older XHR calls are only overridden for GET; other XHR methods go to the server as normal. Stays on in this tab until removed or the tab closes.';
+
+    const line = document.createElement('div');
+    line.className = 'ovr-line';
+    const statusLabel = document.createElement('label');
+    statusLabel.className = 'ovr-status';
+    const statusText = document.createElement('span');
+    statusText.textContent = 'Status';
+    const statusEl = document.createElement('input');
+    statusEl.type = 'number';
+    statusEl.min = '200';
+    statusEl.max = '599';
+    statusEl.inputMode = 'numeric';
+    statusLabel.append(statusText, statusEl);
+    const sourceEl = document.createElement('span');
+    sourceEl.className = 'ovr-source';
+    line.append(statusLabel, sourceEl);
+
+    const bodyEl = document.createElement('textarea');
+    bodyEl.className = 'replay-field';
+    bodyEl.rows = 9;
+    bodyEl.spellcheck = false;
+    bodyEl.setAttribute('aria-label', 'Override response body');
+
+    const warn = document.createElement('div');
+    warn.className = 'replay-warn';
+    warn.hidden = true;
+
+    const actions = document.createElement('div');
+    actions.className = 'replay-actions';
+    const pushBtn = document.createElement('button');
+    pushBtn.className = 'replay-send';
+    pushBtn.type = 'button';
+    pushBtn.textContent = 'Push & reload';
+    pushBtn.title = 'Arm this response and reload the page so it shows up';
+    const fmtBtn = document.createElement('button');
+    fmtBtn.className = 'btn-ghost';
+    fmtBtn.type = 'button';
+    fmtBtn.textContent = 'Format';
+    const resetBtn = document.createElement('button');
+    resetBtn.className = 'btn-ghost';
+    resetBtn.type = 'button';
+    resetBtn.textContent = 'Reset';
+    actions.append(pushBtn, fmtBtn, resetBtn);
+
+    const out = document.createElement('div');
+    out.className = 'replay-result';
+
+    const active = document.createElement('div');
+    active.className = 'ovr-active';
+    active.hidden = true;
+
+    let headers = {};
+    let sourceStatus = { status: 0, statusText: '' };
+    let dirty = false;
+    let lastSource = { src: d, label: 'captured response' };
+
+    const validate = () => {
+      const t = bodyEl.value.trim();
+      let bad = false;
+      if (t && (t[0] === '{' || t[0] === '[') && t.length < 200000) {
+        try { JSON.parse(t); } catch { bad = true; }
+      }
+      warn.hidden = !bad;
+      warn.textContent = bad ? '⚠ Not valid JSON. The page will get it exactly as typed.' : '';
+    };
+
+    bodyEl.addEventListener('input', () => { dirty = true; validate(); });
+    statusEl.addEventListener('input', () => { dirty = true; });
+    box.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        pushBtn.click();
+      }
+    });
+
+    const seed = (src, label, force) => {
+      if (dirty && !force) return;
+      lastSource = { src, label };
+      dirty = false;
+      headers = {};
+      for (const [k, v] of Object.entries(src.responseHeaders || {})) {
+        if (!OVERRIDE_SKIP_HEADERS.test(k)) headers[k] = v;
+      }
+      statusEl.value = String(src.status >= 200 && src.status <= 599 ? src.status : 200);
+      sourceStatus = { status: Number(statusEl.value), statusText: src.statusText || '' };
+      const body = usableBody(src.responseBody) || '';
+      bodyEl.value = prettyJson(body) || body;
+      sourceEl.textContent = `from ${label}`;
+      sourceEl.classList.toggle('warn', !!src.truncated);
+      if (src.truncated) sourceEl.textContent += ' · clipped at capture';
+      validate();
+    };
+
+    const renderActive = (list) => {
+      const items = list || [];
+      badge.hidden = !items.length;
+      badge.textContent = `${items.length} active`;
+      active.hidden = !items.length;
+      if (!items.length) { active.replaceChildren(); return; }
+      const rows = items.map((o) => {
+        const row = document.createElement('div');
+        row.className = 'ovr-item';
+        const m = document.createElement('span');
+        m.className = `method m-${o.method.toLowerCase()}`;
+        m.textContent = o.method;
+        const u = document.createElement('span');
+        u.className = 'ovr-item-url';
+        u.textContent = pathOf(o.url);
+        u.title = o.url;
+        const st = document.createElement('span');
+        st.className = 'ovr-item-status';
+        st.textContent = String(o.status);
+        const rm = document.createElement('button');
+        rm.className = 'ovr-item-remove';
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.title = 'Remove and reload';
+        rm.setAttribute('aria-label', `Remove override for ${o.method} ${o.url}`);
+        rm.addEventListener('click', () => {
+          ask({ op: 'clear', method: o.method, url: o.url }, (res) => {
+            if (res.ok) chrome.tabs.reload(currentTabId);
+          });
+        });
+        row.append(m, u, st, rm);
+        return row;
+      });
+      const foot = document.createElement('div');
+      foot.className = 'ovr-active-foot';
+      const label = document.createElement('span');
+      label.textContent = 'Active in this tab';
+      const clearBtn = document.createElement('button');
+      clearBtn.className = 'btn-ghost danger';
+      clearBtn.type = 'button';
+      clearBtn.textContent = 'Remove all & reload';
+      clearBtn.addEventListener('click', () => {
+        ask({ op: 'clear' }, (res) => {
+          if (res.ok) chrome.tabs.reload(currentTabId);
+        });
+      });
+      foot.append(label, clearBtn);
+      active.replaceChildren(foot, ...rows);
+    };
+
+    const ask = (msg, cb) => {
+      if (currentTabId == null) return;
+      chrome.tabs.sendMessage(currentTabId, { type: 'netlens:override', ...msg }, (res) => {
+        if (chrome.runtime.lastError || !res) {
+          pushBtn.disabled = false;
+          pushBtn.textContent = 'Push & reload';
+          out.replaceChildren(replayNote(`⚠ ${REPLAY_UNREACHABLE}`, 'replay-error'));
+          return;
+        }
+        renderActive(res.overrides);
+        if (!res.ok) {
+          pushBtn.disabled = false;
+          pushBtn.textContent = 'Push & reload';
+          out.replaceChildren(replayNote(`⚠ ${res.error}`, 'replay-error'));
+        } else {
+          out.replaceChildren();
+        }
+        if (cb) cb(res);
+      });
+    };
+
+    pushBtn.addEventListener('click', () => {
+      const t = target();
+      if (!t.url || pushBtn.disabled) return;
+      pushBtn.disabled = true;
+      pushBtn.textContent = 'Reloading…';
+      ask({
+        op: 'set',
+        override: {
+          method: t.method,
+          url: t.url,
+          status: Number(statusEl.value) || 200,
+          statusText: Number(statusEl.value) === sourceStatus.status ? sourceStatus.statusText : '',
+          headers,
+          body: bodyEl.value,
+        },
+      }, (res) => {
+        if (res.ok) chrome.tabs.reload(currentTabId);
+      });
+    });
+    fmtBtn.addEventListener('click', () => {
+      const pretty = prettyJson(bodyEl.value);
+      if (pretty) bodyEl.value = pretty;
+      validate();
+    });
+    resetBtn.addEventListener('click', () => seed(lastSource.src, lastSource.label, true));
+
+    box.append(head, desc, line, bodyEl, warn, actions, out, active);
+    seed(d, 'captured response', true);
+    return {
+      el: box,
+      seed,
+      refresh: () => ask({ op: 'list' }),
+    };
   }
 
   function buildReplay(container, d) {
@@ -1790,12 +2390,13 @@
           return;
         }
         renderReplayResult(out, res, d, payload.headers);
+        if (res.ok) override.seed(res, 'replay response');
       });
     };
     sendBtn.addEventListener('click', send);
 
     const fmtBtn = document.createElement('button');
-    fmtBtn.className = 'copy-btn';
+    fmtBtn.className = 'btn-ghost';
     fmtBtn.type = 'button';
     fmtBtn.textContent = 'Format';
     fmtBtn.addEventListener('click', () => {
@@ -1805,7 +2406,7 @@
     });
 
     const resetBtn = document.createElement('button');
-    resetBtn.className = 'copy-btn';
+    resetBtn.className = 'btn-ghost';
     resetBtn.type = 'button';
     resetBtn.textContent = 'Reset';
     resetBtn.addEventListener('click', reset);
@@ -1838,7 +2439,9 @@
     if (d.requestBodyTruncated) {
       inner.appendChild(replayNote('⚠ Captured body hit the capture limit and is clipped — sending it will not match the original.'));
     }
-    inner.append(actions, out);
+    const override = buildOverride(d, () => ({ method: methodEl.value || 'GET', url: urlEl.value.trim() }));
+    inner.append(actions, out, override.el);
+    wrap.addEventListener('toggle', () => { if (wrap.open) override.refresh(); });
     container.appendChild(wrap);
 
     reset();
@@ -1846,37 +2449,46 @@
   }
 
   // -------------------------------------------------------- text highlighting
+  const MAX_MARKS = 500;
+
   function clearHighlights(containerEl) {
     if (!containerEl) return;
-    const marks = containerEl.querySelectorAll('mark.hl');
-    for (const mark of marks) {
+    const parents = new Set();
+    for (const mark of containerEl.querySelectorAll('mark.hl')) {
       const parent = mark.parentNode;
       if (parent) {
         parent.replaceChild(document.createTextNode(mark.textContent), mark);
-        parent.normalize();
+        parents.add(parent);
       }
     }
+    for (const parent of parents) parent.normalize();
   }
 
-  function highlightMatches(containerEl, queryStr, scrollIntoView = false) {
-    if (!containerEl) return;
+  function highlightMatches(containerEl, queryStr) {
+    const createdMarks = [];
+    createdMarks.total = 0;
+    if (!containerEl) return createdMarks;
     clearHighlights(containerEl);
-    if (!queryStr) return;
+    if (!queryStr) return createdMarks;
     const q = queryStr.toLowerCase();
 
-    const walker = document.createTreeWalker(containerEl, NodeFilter.SHOW_TEXT, null, false);
+    const walker = document.createTreeWalker(containerEl, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        if (n.nodeType === 1) {
+          return n.hidden || n.matches('.copy-btn, .tab, .match-nav, mark') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
     const textNodes = [];
     let node;
     while ((node = walker.nextNode())) {
-      if (node.nodeValue && node.nodeValue.toLowerCase().includes(q)) {
-        const parent = node.parentElement;
-        if (parent && !parent.closest('.copy-btn, .tab, mark')) {
-          textNodes.push(node);
-        }
-      }
+      const lower = node.nodeValue.toLowerCase();
+      let i = lower.indexOf(q);
+      if (i === -1) continue;
+      if (createdMarks.total < MAX_MARKS) textNodes.push(node);
+      while (i !== -1) { createdMarks.total++; i = lower.indexOf(q, i + q.length); }
     }
-
-    const createdMarks = [];
 
     for (const textNode of textNodes) {
       const text = textNode.nodeValue;
@@ -1885,7 +2497,7 @@
       let lastIdx = 0;
       let idx = lower.indexOf(q);
 
-      while (idx !== -1) {
+      while (idx !== -1 && createdMarks.length < MAX_MARKS) {
         if (idx > lastIdx) {
           frag.appendChild(document.createTextNode(text.slice(lastIdx, idx)));
         }
@@ -1915,11 +2527,74 @@
       }
     }
 
-    if (scrollIntoView && createdMarks.length > 0) {
-      try {
-        createdMarks[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      } catch {}
+    return createdMarks;
+  }
+
+  function renderMatchNav(host, marks, query, scroll) {
+    let nav = host.querySelector(':scope > .match-nav');
+    if (!query) { nav?.remove(); return; }
+    if (!nav) {
+      nav = document.createElement('span');
+      nav.className = 'match-nav';
+      nav.innerHTML = '<span class="match-count"></span><button type="button" class="mini-btn" aria-label="Previous match">‹</button><button type="button" class="mini-btn" aria-label="Next match">›</button>';
+      const [, prev, next] = nav.children;
+      prev.addEventListener('click', (e) => { e.stopPropagation(); nav.__step(-1); });
+      next.addEventListener('click', (e) => { e.stopPropagation(); nav.__step(1); });
+      host.insertBefore(nav, host.querySelector(':scope > .fullscreen-btn'));
     }
+    let cur = -1;
+    const countEl = nav.firstChild;
+    const more = marks.total > marks.length ? '+' : '';
+    nav.classList.toggle('none', !marks.length);
+    nav.__step = (dir) => {
+      if (!marks.length) return;
+      marks[cur]?.classList.remove('cur');
+      cur = (cur + dir + marks.length) % marks.length;
+      const m = marks[cur];
+      m.classList.add('cur');
+      countEl.textContent = `${cur + 1}/${marks.length}${more}`;
+      try { m.scrollIntoView({ block: 'center' }); } catch {}
+    };
+    countEl.textContent = marks.length ? `${marks.length}${more} match${marks.length === 1 && !more ? '' : 'es'}` : 'no match here';
+    if (scroll) nav.__step(1);
+  }
+
+  function expandJsonMatches(root, q) {
+    if (!root || !q) return;
+    const lazy = (el) => el.__value !== undefined && !el.closest('[hidden]');
+    const queue = [...root.querySelectorAll('details')].filter(lazy);
+    let opened = 0;
+    while (queue.length && opened < MAX_MARKS) {
+      const det = queue.shift();
+      if (det.__value === undefined) continue;
+      let text;
+      try { text = JSON.stringify(det.__value); } catch { continue; }
+      if (!text || !text.toLowerCase().includes(q)) continue;
+      det.__expand();
+      opened++;
+      for (const child of det.querySelectorAll(':scope > details')) if (lazy(child)) queue.push(child);
+    }
+  }
+
+  function searchDetail(detail, q, scroll = false) {
+    if (!detail) return;
+    detail.__q = q;
+    expandJsonMatches(detail, q);
+    const tabs = detail.querySelector('.tabs');
+    tabs?.__markHits?.(q);
+    renderMatchNav(tabs || detail.querySelector('.row-detail-inner') || detail, highlightMatches(detail, q), q, scroll);
+  }
+
+  function runFullscreenSearch() {
+    const q = fullscreenSearchEl.value.trim().toLowerCase();
+    expandJsonMatches(fullscreenBodyEl, q);
+    renderMatchNav(fullscreenSearchEl.parentElement, highlightMatches(fullscreenBodyEl, q), q, true);
+  }
+
+  function refreshSearchIn(el) {
+    const detail = el.closest('.row-detail');
+    if (detail) searchDetail(detail, filterEl.value.trim().toLowerCase());
+    else if (fullscreenBodyEl.contains(el)) runFullscreenSearch();
   }
 
   // ------------------------------------------------------------ filtering
@@ -1936,8 +2611,18 @@
     let visibleCount = 0;
     for (const { data, el } of entries) {
       const isEntryLog = data.kind === 'log';
-      const matchesText =
-        !test || test(el.dataset.hay) || test(bodyHay(data));
+      let hit = '';
+      let matchesText = !test || test(el.dataset.hay);
+      if (!matchesText) {
+        const hays = bodyHay(data);
+        hit = Object.keys(hays).find(k => test(hays[k])) || '';
+        matchesText = !!hit;
+      }
+      const statusEl = el.querySelector('.row-head > .status');
+      if (statusEl) {
+        if (hit && hit !== 'log') statusEl.dataset.hit = `in ${hit}`;
+        else delete statusEl.dataset.hit;
+      }
 
       let matchesScope = true;
       if (currentScope === 'api') {
@@ -1965,13 +2650,8 @@
 
       if (el.classList.contains('open')) {
         const detail = el.querySelector('.row-detail');
-        if (detail) {
-          if (matches && q) {
-            highlightMatches(detail, q, true);
-          } else {
-            clearHighlights(detail);
-          }
-        }
+        const dq = matches ? q : '';
+        if (detail && detail.__q !== dq) searchDetail(detail, dq, true);
       }
     }
     for (const session of sessions) {
@@ -1983,7 +2663,8 @@
 
     // The badge otherwise keeps reading the unfiltered total, so filtering
     // 200 rows down to zero looked identical to the capture having died.
-    countEl.textContent = visibleCount === entries.length ? String(entries.length) : `${visibleCount} / ${entries.length}`;
+    const noun = entries.length === 1 ? 'request' : 'requests';
+    countEl.textContent = visibleCount === entries.length ? `${entries.length} ${noun}` : `${visibleCount} of ${entries.length} ${noun}`;
     filterEmptyEl.classList.toggle('visible', entries.length > 0 && visibleCount === 0);
   }
 
@@ -1994,6 +2675,11 @@
   }
 
   filterEl.addEventListener('input', scheduleFilter);
+  filterEl.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const nav = listEl.querySelector('.row.open .match-nav');
+    if (nav) { e.preventDefault(); nav.__step(e.shiftKey ? -1 : 1); }
+  });
 
   function setScope(scope) {
     currentScope = scope;
@@ -2038,6 +2724,37 @@
   }
 
   // ------------------------------------------------------------- ingest
+  // Rows sit in send order, but responses land in any order and the page
+  // usually renders whichever arrived last. Dim older calls to the same
+  // endpoint, and flag one that finished after a newer call, since the page
+  // may now be showing that stale response. Ids restart per page load, so
+  // this is only valid within one session.
+  function markRepeats(entry) {
+    const d = entry.data;
+    if (d.kind !== 'fetch' && d.kind !== 'xhr') return;
+    let key;
+    try {
+      const u = new URL(d.url);
+      key = `${d.method} ${u.origin}${u.pathname}`;
+    } catch {
+      key = `${d.method} ${d.url}`;
+    }
+    let ep = endpoints.get(key);
+    if (!ep) endpoints.set(key, (ep = { latest: entry, doneId: 0 }));
+    if (d.id > ep.latest.data.id) {
+      ep.latest.el.classList.add('superseded');
+      ep.latest = entry;
+    } else if (ep.latest !== entry) {
+      entry.el.classList.add('superseded');
+    }
+    if (d.pending) return;
+    if (d.id < ep.doneId) {
+      entry.el.classList.add('stale');
+      entry.el.querySelector('.row-head').title = 'Finished after a newer call to this endpoint, so the page may be showing this older response';
+    }
+    ep.doneId = Math.max(ep.doneId, d.id);
+  }
+
   function addEntries(batch) {
     if (!batch || !batch.length) return;
     const pinned = isPinnedToBottom();
@@ -2049,15 +2766,23 @@
     const currentSession = sessions[sessions.length - 1];
 
     for (const d of batch) {
+      if (d.kind === 'streamchunk') {
+        applyStreamChunk(d);
+        continue;
+      }
       const key = `${d.id}:${d.startedAt}`;
       const placeholder = pendingRows.get(key);
       if (placeholder) {
-        if (d.pending) continue;
-        pendingRows.delete(key);
+        if (d.pending && (!d.streaming || placeholder.data.streaming)) continue;
+        if (!d.pending) pendingRows.delete(key);
+        dirtyStreams.delete(placeholder);
+        const wasOpen = placeholder.el.classList.contains('open');
         const el = buildRow(d);
         placeholder.el.replaceWith(el);
         placeholder.el = el;
         placeholder.data = d;
+        markRepeats(placeholder);
+        if (wasOpen) el.querySelector('.row-head').click();
         continue;
       }
       const el = buildRow(d);
@@ -2065,6 +2790,7 @@
       // already exists, so there is nothing new to place in the list.
       if (!el) continue;
       const entry = { data: d, el };
+      markRepeats(entry);
       if (d.pending) pendingRows.set(key, entry);
       entries.push(entry);
       currentSession.entries.push(entry);
@@ -2073,7 +2799,7 @@
     currentSession.containerEl.appendChild(frag);
 
     if (currentSession.pending) {
-      currentSession.pending.push(...batch.filter((d) => !d.pending));
+      currentSession.pending.push(...batch.filter((d) => !d.pending && d.kind !== 'streamchunk'));
       scheduleDbFlush();
     }
 
@@ -2087,6 +2813,7 @@
       if (i >= entries.length) break;
       const [removed] = entries.splice(i, 1);
       removed.el.remove();
+      if (removed.data) pendingRows.delete(`${removed.data.id}:${removed.data.startedAt}`);
       for (const s of sessions) {
         const idx = s.entries.indexOf(removed);
         if (idx !== -1) {
@@ -2139,6 +2866,7 @@
     restoredIds.clear();
     socketRows.clear();
     pendingRows.clear();
+    endpoints.clear();
     if (diagBadge) diagBadge.hidden = true;
     listEl.textContent = '';
     updateCount();
@@ -2191,8 +2919,6 @@
       if (chrome.runtime.lastError || !tab) return;
       currentTabUrl = tab.url;
       requestDump(tabId);
-      const panel = document.getElementById('storagePanel');
-      if (panel && !panel.hidden) loadStorage();
     });
   }
 
@@ -2227,19 +2953,23 @@
   });
 
   // ---------------------------------------------------------- live batches
-  chrome.runtime.onMessage.addListener((msg, sender) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || !sender.tab || sender.tab.id !== currentTabId) return;
     if (msg.type === 'netlens:batch') {
+      // Without a reply the content script sees "port closed" as lastError,
+      // decides the panel is gone and drops every batch for the next 2s.
+      sendResponse(true);
       if (paused) return;
       addEntries(msg.batch);
     } else if (msg.type === 'netlens:locate' && msg.id != null) {
+      sendResponse(true);
       jumpToEntryId(msg.id);
     }
   });
 
   // -------------------------------------------------------------- controls
-  const PAUSE_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
-  const PLAY_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><path d="M7 4l13 8-13 8V4z"/></svg>';
+  const PAUSE_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/></svg>';
+  const PLAY_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M10 8.5v7l5.5-3.5z"/></svg>';
   pauseBtn.addEventListener('click', () => {
     paused = !paused;
     pauseBtn.classList.toggle('active', paused);
@@ -2249,107 +2979,6 @@
   });
 
   clearBtn.addEventListener('click', () => clearAll(true));
-
-  // -------------------------------------------------------- storage viewer
-  const storageBtn = document.getElementById('storageBtn');
-  const storagePanel = document.getElementById('storagePanel');
-  const storagePanelClose = document.getElementById('storagePanelClose');
-  const storageRefreshBtn = document.getElementById('storageRefreshBtn');
-  const storageSectionsEl = document.getElementById('storageSections');
-  const storageOriginEl = document.getElementById('storageOrigin');
-
-  function buildStorageSection(title, items) {
-    const details = document.createElement('details');
-    details.className = 'storage-section';
-    details.open = items.length > 0;
-    const summary = document.createElement('summary');
-    summary.textContent = `${title} (${items.length})`;
-    details.appendChild(summary);
-
-    if (!items.length) {
-      const note = document.createElement('div');
-      note.className = 'note storage-empty';
-      note.textContent = 'No entries.';
-      details.appendChild(note);
-      return details;
-    }
-
-    const table = document.createElement('table');
-    table.className = 'kv decoded-table';
-    for (const item of items) {
-      const tr = document.createElement('tr');
-      const tdKey = document.createElement('td');
-      tdKey.className = 'decoded-key-cell';
-      tdKey.textContent = item.key;
-      if (item.hint) tdKey.title = item.hint;
-
-      const tdVal = document.createElement('td');
-      tdVal.className = 'decoded-val-cell';
-      const pre = document.createElement('pre');
-      pre.className = 'raw';
-      pre.textContent = item.value == null ? '' : String(item.value);
-      tdVal.appendChild(pre);
-
-      const decoded = tryDecodeStructure(item.value, customDecoders);
-      if (decoded) {
-        const badge = document.createElement('div');
-        badge.className = 'decoded-method-label';
-        badge.textContent = `↳ ${decoded.method}`;
-        tdVal.appendChild(badge);
-        tdVal.appendChild(renderValueNode(decoded.value));
-      }
-
-      tr.append(tdKey, tdVal);
-      table.appendChild(tr);
-    }
-    details.appendChild(table);
-    return details;
-  }
-
-  function loadStorage() {
-    if (!storageSectionsEl) return;
-    storageSectionsEl.textContent = '';
-    const loading = document.createElement('div');
-    loading.className = 'note storage-empty';
-    loading.textContent = 'Loading…';
-    storageSectionsEl.appendChild(loading);
-
-    if (storageOriginEl) {
-      try { storageOriginEl.textContent = currentTabUrl ? new URL(currentTabUrl).origin : ''; }
-      catch { storageOriginEl.textContent = currentTabUrl || ''; }
-    }
-
-    if (currentTabId == null) {
-      storageSectionsEl.textContent = '';
-      const note = document.createElement('div');
-      note.className = 'note storage-empty';
-      note.textContent = 'No active tab.';
-      storageSectionsEl.appendChild(note);
-      return;
-    }
-
-    const finish = (sessionItems, cookieItems) => {
-      storageSectionsEl.textContent = '';
-      storageSectionsEl.appendChild(buildStorageSection('Session Storage', sessionItems));
-      storageSectionsEl.appendChild(buildStorageSection('Cookies', cookieItems));
-    };
-
-    chrome.tabs.sendMessage(currentTabId, { type: 'netlens:storage:get' }, (res) => {
-      void chrome.runtime.lastError;
-      const sessionItems = Object.entries(res?.session || {}).map(([key, value]) => ({ key, value }));
-
-      try {
-        chrome.cookies.getAll({ url: currentTabUrl }, (cookies) => {
-          const cookieItems = (cookies || []).map((c) => ({
-            key: c.name,
-            value: c.value,
-            hint: `${c.domain}${c.path}${c.httpOnly ? ' · HttpOnly' : ''}${c.secure ? ' · Secure' : ''}`,
-          }));
-          finish(sessionItems, cookieItems);
-        });
-      } catch { finish(sessionItems, []); }
-    });
-  }
 
   // ------------------------------------------------------------ page styles
   const paletteBtn = document.getElementById('paletteBtn');
@@ -2518,8 +3147,15 @@
     });
   }
   if (fullscreenSearchEl) {
+    let fsDebounce = null;
     fullscreenSearchEl.addEventListener('input', () => {
-      highlightMatches(fullscreenBodyEl, fullscreenSearchEl.value.trim().toLowerCase(), false);
+      clearTimeout(fsDebounce);
+      fsDebounce = setTimeout(runFullscreenSearch, FILTER_DEBOUNCE_MS);
+    });
+    fullscreenSearchEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      fullscreenSearchEl.parentElement.querySelector(':scope > .match-nav')?.__step(e.shiftKey ? -1 : 1);
     });
   }
 
@@ -2673,7 +3309,6 @@
     });
   }
 
-  wireToolbarToggle(diagBtn, document.getElementById('setShowDiag'), 'netlensShowDiag', closeDiagPanel);
 
   // --------------------------------------------------------- saved sessions
   const historyBtn = document.getElementById('historyBtn');
@@ -2824,23 +3459,6 @@
     });
   }
 
-  if (storageBtn && storagePanel) {
-    const openStoragePanel = () => { openSlidePanel(storagePanel); loadStorage(); };
-    const closeStoragePanel = () => closeSlidePanel(storagePanel);
-    slidePanels.push({ el: storagePanel, close: closeStoragePanel });
-
-    storageBtn.addEventListener('click', () => {
-      if (storagePanel.hidden) openStoragePanel(); else closeStoragePanel();
-    });
-    storagePanelClose.addEventListener('click', closeStoragePanel);
-    storageRefreshBtn.addEventListener('click', loadStorage);
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !storagePanel.hidden) closeStoragePanel();
-    });
-
-    wireToolbarToggle(storageBtn, document.getElementById('setShowStorage'), 'netlensShowStorage', closeStoragePanel);
-  }
-
   // ------------------------------------------------------- element inspector
   const inspectBtn = document.getElementById('inspectBtn');
   const inspectPanel = document.getElementById('inspectPanel');
@@ -2893,7 +3511,7 @@
     if (data.defaultsUnavailable) {
       const warn = document.createElement('div');
       warn.className = 'trunc-note';
-      warn.textContent = '⚠ Page CSP blocked the baseline frame — showing every property, not just authored ones.';
+      warn.textContent = '⚠ This page blocked the clean comparison frame, so every property is shown, not just authored ones.';
       cssWrap.appendChild(warn);
     }
     // Copy takes the pseudos along even though they are rendered separately —
@@ -3743,24 +4361,110 @@
   const decoderPanelClose = document.getElementById('decoderPanelClose');
   const decoderListEl = document.getElementById('decoderList');
   const decoderForm = document.getElementById('decoderForm');
+  const decoderFormTitle = document.getElementById('decoderFormTitle');
   const decoderNameEl = document.getElementById('decoderName');
+  const decoderMatchEl = document.getElementById('decoderMatch');
   const decoderChainGroup = document.getElementById('decoderChainGroup');
   const decoderChainStepsEl = document.getElementById('decoderChainSteps');
   const decoderCodeGroup = document.getElementById('decoderCodeGroup');
   const decoderCodeEl = document.getElementById('decoderCode');
+  const decoderSampleEl = document.getElementById('decoderSample');
+  const decoderTestOut = document.getElementById('decoderTestOut');
+  const decoderCancelBtn = document.getElementById('decoderCancel');
+  const decoderSubmitBtn = document.getElementById('decoderSubmit');
+  const fnRulesSupported = typeof browser === 'undefined';
 
-  function buildChainStepCheckboxes() {
+  let chainSteps = [];
+  let chainPick = DECODER_STEPS[0].id;
+  let editingRuleId = null;
+
+  function ruleType() {
+    return decoderForm.decoderType.value;
+  }
+
+  function setRuleType(type) {
+    decoderForm.decoderType.value = type;
+    const isFn = type === 'function';
+    decoderChainGroup.classList.toggle('is-collapsed', isFn);
+    decoderCodeGroup.classList.toggle('is-collapsed', !isFn);
+  }
+
+  function renderChainSteps() {
     if (!decoderChainStepsEl) return;
     decoderChainStepsEl.textContent = '';
-    for (const step of DECODER_STEPS) {
-      const label = document.createElement('label');
-      label.className = 'decoder-step-check';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.value = step.id;
-      label.append(cb, document.createTextNode(step.label));
-      decoderChainStepsEl.appendChild(label);
+    const list = document.createElement('div');
+    list.className = 'decoder-chain-list';
+    if (!chainSteps.length) {
+      const empty = document.createElement('span');
+      empty.className = 'decoder-hint';
+      empty.textContent = 'No steps yet.';
+      list.appendChild(empty);
     }
+    chainSteps.forEach((ref, i) => {
+      if (i) {
+        const arrow = document.createElement('span');
+        arrow.className = 'decoder-chain-arrow';
+        arrow.textContent = '→';
+        list.appendChild(arrow);
+      }
+      const label = stepLabel(ref) || `${ref} (unknown)`;
+      const chip = document.createElement('span');
+      chip.className = 'decoder-chain-chip';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = '✕';
+      remove.setAttribute('aria-label', `Remove step ${i + 1}, ${label}`);
+      remove.addEventListener('click', () => {
+        chainSteps.splice(i, 1);
+        renderChainSteps();
+        scheduleRuleTest();
+      });
+      chip.append(`${i + 1}. ${label}`, remove);
+      list.appendChild(chip);
+    });
+
+    const addRow = document.createElement('div');
+    addRow.className = 'decoder-chain-add';
+    const select = document.createElement('select');
+    select.className = 'manual-select';
+    select.setAttribute('aria-label', 'Step to add');
+    for (const step of DECODER_STEPS) select.add(new Option(step.label, step.id));
+    select.value = chainPick;
+    const argInput = document.createElement('input');
+    argInput.type = 'number';
+    argInput.className = 'decoder-arg';
+    const syncArg = () => {
+      const step = DECODER_STEP_MAP[select.value];
+      argInput.hidden = !step.arg;
+      if (step.arg) {
+        argInput.min = step.arg.min;
+        argInput.max = step.arg.max;
+        argInput.value = step.arg.def;
+        argInput.setAttribute('aria-label', step.arg.label);
+        argInput.title = step.arg.label;
+      }
+    };
+    syncArg();
+    select.addEventListener('change', () => { chainPick = select.value; syncArg(); });
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'mini-btn';
+    add.textContent = 'Add step';
+    add.addEventListener('click', () => {
+      const step = DECODER_STEP_MAP[select.value];
+      const ref = step.arg ? `${step.id}:${argInput.value}` : step.id;
+      if (!parseStep(ref)) {
+        argInput.classList.add('input-error');
+        return;
+      }
+      argInput.classList.remove('input-error');
+      chainSteps.push(ref);
+      decoderChainStepsEl.classList.remove('input-error');
+      renderChainSteps();
+      scheduleRuleTest();
+    });
+    addRow.append(select, argInput, add);
+    decoderChainStepsEl.append(list, addRow);
   }
 
   function renderDecoderList() {
@@ -3769,28 +4473,132 @@
     if (!customDecoders.length) {
       const note = document.createElement('div');
       note.className = 'note';
-      note.textContent = 'No custom decoders yet.';
+      note.textContent = 'No rules yet. Auto-detect still runs on every request.';
       decoderListEl.appendChild(note);
       return;
     }
     for (const cd of customDecoders) {
       const row = document.createElement('div');
       row.className = 'decoder-row';
-      const label = document.createElement('span');
-      const stepLabels = cd.type === 'chain' ? cd.steps.map(id => (DECODER_STEP_MAP[id] || { label: id }).label) : [];
-      label.textContent = cd.type === 'function' ? `${cd.name} (JS function)` : `${cd.name} (${stepLabels.join(' → ')})`;
+      if (cd.id === editingRuleId) row.classList.add('is-editing');
+      const info = document.createElement('div');
+      info.className = 'decoder-row-info';
+      const name = document.createElement('div');
+      name.className = 'decoder-row-name';
+      name.textContent = cd.name;
+      const scope = document.createElement('div');
+      scope.className = 'decoder-row-meta';
+      scope.textContent = (cd.match || '').trim() ? `Applies to ${cd.match.trim()}` : 'Applies to every site';
+      const how = document.createElement('div');
+      how.className = 'decoder-row-meta';
+      how.textContent = cd.type === 'function' ? 'JS function' : chainLabel(cd.steps || []);
+      info.append(name, scope, how);
+
+      const actions = document.createElement('div');
+      actions.className = 'decoder-row-actions';
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'mini-btn';
+      edit.textContent = 'Edit';
+      edit.setAttribute('aria-label', `Edit rule ${cd.name}`);
+      edit.addEventListener('click', () => loadRuleIntoForm(cd));
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'mini-btn danger';
       del.textContent = 'Delete';
+      del.setAttribute('aria-label', `Delete rule ${cd.name}`);
       del.addEventListener('click', () => {
         customDecoders = customDecoders.filter(x => x.id !== cd.id);
         saveCustomDecoders();
+        if (editingRuleId === cd.id) resetRuleForm();
         renderDecoderList();
       });
-      row.append(label, del);
+      actions.append(edit, del);
+      row.append(info, actions);
       decoderListEl.appendChild(row);
     }
+  }
+
+  function resetRuleForm() {
+    editingRuleId = null;
+    decoderForm.reset();
+    chainSteps = [];
+    setRuleType('chain');
+    decoderFormTitle.textContent = 'New rule';
+    decoderSubmitBtn.textContent = 'Save rule';
+    decoderCancelBtn.hidden = true;
+    decoderNameEl.classList.remove('input-error');
+    decoderChainStepsEl.classList.remove('input-error');
+    decoderCodeEl.classList.remove('input-error');
+    decoderTestOut.textContent = '';
+    renderChainSteps();
+  }
+
+  function loadRuleIntoForm(rule, { sample = '' } = {}) {
+    resetRuleForm();
+    editingRuleId = rule.id || null;
+    decoderNameEl.value = rule.name || '';
+    decoderMatchEl.value = rule.match || '';
+    setRuleType(rule.type === 'function' && fnRulesSupported ? 'function' : 'chain');
+    chainSteps = Array.isArray(rule.steps) ? rule.steps.slice() : [];
+    decoderCodeEl.value = rule.code || '';
+    decoderSampleEl.value = sample;
+    if (editingRuleId) {
+      decoderFormTitle.textContent = `Editing "${rule.name}"`;
+      decoderSubmitBtn.textContent = 'Update rule';
+      decoderCancelBtn.hidden = false;
+    }
+    renderChainSteps();
+    renderDecoderList();
+    runRuleTest();
+  }
+
+  function openRuleEditor(prefill, sample) {
+    if (!decoderPanel) return;
+    if (decoderPanel.hidden) openSlidePanel(decoderPanel);
+    if (prefill) loadRuleIntoForm(prefill, { sample });
+    else renderDecoderList();
+    requestAnimationFrame(() => decoderNameEl.focus());
+  }
+
+  let ruleTestTimer = null;
+  let ruleTestSeq = 0;
+  function scheduleRuleTest() {
+    clearTimeout(ruleTestTimer);
+    ruleTestTimer = setTimeout(runRuleTest, 250);
+  }
+
+  async function runRuleTest() {
+    const seq = ++ruleTestSeq;
+    const raw = decoderSampleEl.value;
+    decoderTestOut.textContent = '';
+    if (!raw.trim()) return;
+    const input = unwrapJsonString(raw);
+    let result;
+    try {
+      if (ruleType() === 'function') {
+        const code = decoderCodeEl.value.trim();
+        if (!code) return showRuleTest('Write a function to test it.');
+        result = await runCustomFunction(code, input);
+      } else {
+        if (!chainSteps.length) return showRuleTest('Add a step to test it.');
+        result = runChainDecoder(chainSteps, input);
+      }
+    } catch (err) {
+      if (seq === ruleTestSeq) showRuleTest(err.message || String(err));
+      return;
+    }
+    if (seq !== ruleTestSeq) return;
+    if (!isUsefulResult(result, input)) return showRuleTest('This rule produces nothing for the sample.');
+    decoderTestOut.appendChild(renderValueNode(result));
+  }
+
+  function showRuleTest(msg) {
+    const el = document.createElement('div');
+    el.className = 'manual-error';
+    el.textContent = msg;
+    decoderTestOut.textContent = '';
+    decoderTestOut.appendChild(el);
   }
 
   const settingsBtn = document.getElementById('settingsBtn');
@@ -3802,13 +4610,24 @@
       if (settingsPanel.hidden) openSlidePanel(settingsPanel); else closeSettings();
     });
     document.getElementById('settingsPanelClose').addEventListener('click', closeSettings);
+    const setTabBtns = Array.from(settingsPanel.querySelectorAll('.set-tab-btn'));
+    const setTabs = Array.from(settingsPanel.querySelectorAll('.set-tab'));
+    for (const btn of setTabBtns) {
+      btn.addEventListener('click', () => {
+        for (const b of setTabBtns) {
+          b.classList.toggle('active', b === btn);
+          b.setAttribute('aria-selected', String(b === btn));
+        }
+        for (const t of setTabs) t.hidden = t.dataset.tab !== btn.dataset.setTab;
+      });
+    }
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !settingsPanel.hidden) closeSettings();
     });
   }
 
   if (decodersBtn && decoderPanel) {
-    buildChainStepCheckboxes();
+    renderChainSteps();
 
     const openPanel = () => {
       renderDecoderList();
@@ -3827,41 +4646,51 @@
 
     // Firefox (the only browser defining `browser`) ignores manifest sandbox
     // pages, so runCustomFunction has nowhere to eval.
-    if (typeof browser !== 'undefined') document.getElementById('decoderTypeFunction').hidden = true;
+    if (!fnRulesSupported) document.getElementById('decoderTypeFunction').hidden = true;
 
     decoderForm.querySelectorAll('input[name="decoderType"]').forEach((radio) => {
       radio.addEventListener('change', () => {
-        const isFn = decoderForm.decoderType.value === 'function';
-        decoderChainGroup.classList.toggle('is-collapsed', isFn);
-        decoderCodeGroup.classList.toggle('is-collapsed', !isFn);
+        setRuleType(ruleType());
+        scheduleRuleTest();
       });
+    });
+    decoderSampleEl.addEventListener('input', scheduleRuleTest);
+    decoderCodeEl.addEventListener('input', scheduleRuleTest);
+    decoderCancelBtn.addEventListener('click', () => {
+      resetRuleForm();
+      renderDecoderList();
     });
 
     decoderForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const name = decoderNameEl.value.trim();
+      decoderNameEl.classList.toggle('input-error', !name);
       if (!name) return;
-      const type = decoderForm.decoderType.value;
-      const entry = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, type };
+      const type = ruleType();
+      const entry = {
+        id: editingRuleId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        type,
+        match: decoderMatchEl.value.trim(),
+      };
       if (type === 'function') {
         const code = decoderCodeEl.value.trim();
+        decoderCodeEl.classList.toggle('input-error', !code);
         if (!code) return;
         entry.code = code;
       } else {
-        const steps = Array.from(decoderChainStepsEl.querySelectorAll('input:checked')).map(cb => cb.value);
-        if (!steps.length) {
+        if (!chainSteps.length) {
           decoderChainStepsEl.classList.add('input-error');
           return;
         }
         decoderChainStepsEl.classList.remove('input-error');
-        entry.steps = steps;
+        entry.steps = chainSteps.slice();
       }
-      customDecoders.push(entry);
+      const idx = customDecoders.findIndex(x => x.id === entry.id);
+      if (idx >= 0) customDecoders[idx] = entry; else customDecoders.push(entry);
       saveCustomDecoders();
+      resetRuleForm();
       renderDecoderList();
-      decoderForm.reset();
-      decoderChainGroup.classList.remove('is-collapsed');
-      decoderCodeGroup.classList.add('is-collapsed');
     });
   }
 

@@ -4,11 +4,15 @@
   window.__netlens_installed = true;
 
   // Page scripts can post __netlens_config too, so clamp to what the panel offers.
-  const clampMaxBody = (n) => Math.min(Math.max(Number(n) || 0, 1024), 5 * 1024 * 1024);
+  const clampMaxBody = (n) => Math.min(Math.max(Number(n) || 0, 1024), 50 * 1024 * 1024);
+  // Settings arrive from the content script a moment after load. They are
+  // deliberately not cached in the page's localStorage: that is the site's
+  // storage, and the site could see and change whatever was left there.
   let MAX_BODY = 200 * 1024;
+  // Earlier versions did cache them there, so clear what they left behind.
   try {
-    const saved = localStorage.getItem('__netlens_max_body');
-    if (saved !== null) MAX_BODY = clampMaxBody(saved);
+    localStorage.removeItem('__netlens_max_body');
+    localStorage.removeItem('__netlens_capture_all_logs');
   } catch {}
   const FLUSH_MS = 100;
   // A page can fire thousands of requests inside one flush window. Sending
@@ -62,8 +66,12 @@
   function flush() {
     flushTimer = null;
     if (!queue.length) return;
-    const batch = queue;
+    // A request that finished inside the flush window needs no placeholder.
+    const done = new Set();
+    for (const d of queue) if (!d.pending && d.kind !== 'streamchunk') done.add(d.id);
+    const batch = queue.filter((d) => !d.pending || !done.has(d.id));
     queue = [];
+    openChunks.clear();
     try { window.postMessage({ __netlens: true, batch }, '*'); } catch {}
   }
 
@@ -75,6 +83,71 @@
   const STREAM_CT = /event-stream|x-ndjson|stream\+json/i;
 
   const isReadableBody = (ct) => READABLE_CT.test(ct) && !STREAM_CT.test(ct);
+
+  const MAX_TIMELINE = 5000;
+  const openChunks = new Map();
+
+  function emitChunk(id, startedAt, text, offset, t) {
+    const open = openChunks.get(id);
+    if (open) {
+      open.text += text;
+      open.marks.push([offset, t]);
+      return;
+    }
+    const chunk = { id, startedAt, kind: 'streamchunk', text, marks: [[offset, t]] };
+    openChunks.set(id, chunk);
+    enqueue(chunk);
+  }
+
+  function drainStream(res, base, start) {
+    let reader;
+    try { reader = res.body.getReader(); } catch { return false; }
+    const decoder = new TextDecoder();
+    const timeline = [];
+    let raw = '';
+    let size = 0;
+    let truncated = false;
+
+    const push = (text) => {
+      if (!text) return;
+      size += text.length;
+      if (truncated) return;
+      const room = MAX_BODY - raw.length;
+      if (text.length > room) {
+        text = text.slice(0, room);
+        truncated = true;
+      }
+      raw += text;
+      const t = Math.round(now() - start);
+      if (timeline.length < MAX_TIMELINE) timeline.push([raw.length, t]);
+      emitChunk(base.id, base.startedAt, text, raw.length, t);
+    };
+    const finish = (extra) => enqueue({
+      ...base,
+      duration: now() - start,
+      responseBody: raw,
+      truncated,
+      responseSize: size,
+      streamed: true,
+      streamTimeline: timeline,
+      ...extra,
+    });
+    const pump = () => reader.read().then(({ done, value }) => {
+      if (done) {
+        push(decoder.decode());
+        finish();
+        return;
+      }
+      push(decoder.decode(value, { stream: true }));
+      pump();
+    }, (err) => finish({ streamError: (err && err.message) || 'Stream ended early' }));
+
+    enqueue({ ...base, pending: true, streaming: true, responseBody: '', responseSize: 0, streamTimeline: [] });
+    pump();
+    return true;
+  }
+
+  const PENDING_BODY = '[pending, response appears when the request finishes]';
 
   // ------------------------------------------------------------------ logs
   // Sliding one-second window shared by anything that can fire faster than
@@ -103,22 +176,52 @@
 
   const logAllowed = makeRateLimiter(50, 'log(s)');
 
-  function safeStringify(val, depth = 4, seen) {
+  // One log call may hand over an object graph of any size, and this runs on
+  // the page's own thread whether or not the panel is open, so the walk is
+  // bounded in total as well as in depth and breadth.
+  const LOG_NODE_BUDGET = 2000;
+
+  function safeStringify(val, depth = 4, seen, budget) {
     if (val instanceof Error) return `${val.message}\n${val.stack || ''}`;
     if (typeof Element !== 'undefined' && val instanceof Element) return `[${val.tagName}]`;
     if (typeof val === 'function') return `[Function ${val.name || 'anonymous'}]`;
+    // Neither survives the trip to the panel: postMessage cannot clone a
+    // symbol and runtime messaging cannot serialise a bigint, and either one
+    // takes every other capture in the batch (or the whole ring) down with it.
+    if (typeof val === 'bigint') return `${val}n`;
+    if (typeof val === 'symbol') return val.toString();
     if (typeof val !== 'object' || val === null) return val;
+    // These have no enumerable keys, so the generic walk below would report
+    // every one of them as an empty object.
+    // Tag, not instanceof: a value from another frame has that frame's
+    // constructors and would fail the check.
+    let tag = '';
+    try { tag = Object.prototype.toString.call(val); } catch {}
+    try {
+      if (tag === '[object Date]') return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
+      if (tag === '[object RegExp]') return String(val);
+    } catch {}
     seen = seen || new WeakSet();
+    budget = budget || { left: LOG_NODE_BUDGET };
     if (seen.has(val)) return '[Circular]';
     if (depth <= 0) return Array.isArray(val) ? '[Array]' : '[Object]';
+    if (budget.left <= 0) return '[…]';
     seen.add(val);
     try {
-      if (Array.isArray(val)) return val.slice(0, 50).map((v) => safeStringify(v, depth - 1, seen));
+      const walk = (v) => { budget.left--; return safeStringify(v, depth - 1, seen, budget); };
+      if (Array.isArray(val)) return val.slice(0, 50).map(walk);
+      if (tag === '[object Map]') {
+        return { [`Map(${val.size})`]: Array.from(val).slice(0, 50).map(([k, v]) => [walk(k), walk(v)]) };
+      }
+      if (tag === '[object Set]') return { [`Set(${val.size})`]: Array.from(val).slice(0, 50).map(walk) };
       const out = {};
       let n = 0;
       for (const k in val) {
-        if (++n > 50) { out['…'] = 'truncated'; break; }
-        out[k] = safeStringify(val[k], depth - 1, seen);
+        if (++n > 50 || budget.left <= 0) { out['…'] = 'truncated'; break; }
+        // Reading an accessor runs page code: it can be slow, throw, or
+        // change state, all for a log line. DevTools leaves these unread too.
+        const desc = Object.getOwnPropertyDescriptor(val, k);
+        out[k] = desc && desc.get ? '[Getter]' : walk(val[k]);
       }
       return out;
     } catch {
@@ -129,13 +232,13 @@
   function enqueueLog(level, args, extra) {
     if (!logAllowed()) return;
 
+    // Serialised once and reused for the message: walking each argument a
+    // second time doubled the cost of every log for the same result.
+    const budget = { left: LOG_NODE_BUDGET };
+    const safeArgs = args.map((a) => safeStringify(a, 4, null, budget));
     let message;
     try {
-      message = args.map((a) => {
-        if (typeof a === 'string') return a;
-        const s = safeStringify(a);
-        return typeof s === 'string' ? s : JSON.stringify(s);
-      }).join(' ');
+      message = safeArgs.map((s) => (typeof s === 'string' ? s : JSON.stringify(s))).join(' ');
     } catch { message = '[unrenderable log]'; }
 
     enqueue(Object.assign({
@@ -143,26 +246,25 @@
       kind: 'log',
       level,
       message: truncate(message).body,
-      args: args.map((a) => safeStringify(a)),
+      args: safeArgs,
       startedAt: Date.now(),
     }, extra));
   }
 
   let captureAllLogs = true;
-  try {
-    const saved = localStorage.getItem('__netlens_capture_all_logs');
-    if (saved !== null) captureAllLogs = saved === 'true';
-  } catch {}
 
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
     if (event.data.__netlens_config && event.data.maxBody > 0) {
       MAX_BODY = clampMaxBody(event.data.maxBody);
-      try { localStorage.setItem('__netlens_max_body', String(MAX_BODY)); } catch {}
     }
     if (event.data.__netlens_config && event.data.captureAllLogs !== undefined) {
       captureAllLogs = Boolean(event.data.captureAllLogs);
-      try { localStorage.setItem('__netlens_capture_all_logs', String(captureAllLogs)); } catch {}
+      // Logs from before the setting arrived were captured under the default.
+      // Drop the ones still waiting to be sent that it would have skipped.
+      if (!captureAllLogs) {
+        queue = queue.filter((d) => d.kind !== 'log' || d.level === 'error' || d.level === 'warn');
+      }
     }
   });
 
@@ -203,6 +305,151 @@
         stack: reason && reason.stack ? reason.stack : null,
       });
     } catch {}
+  });
+
+  // ------------------------------------------------------------ overrides
+  const overrides = new Map();
+  const MAX_OVERRIDES = 50;
+  const overrideKey = (method, url) => `${String(method || 'GET').toUpperCase()} ${absolutize(url)}`;
+
+  function findOverride(method, url) {
+    if (!overrides.size) return null;
+    return overrides.get(overrideKey(method, url)) || null;
+  }
+
+  function sanitizeOverride(raw) {
+    const r = raw || {};
+    const status = Math.round(Number(r.status));
+    const headers = {};
+    for (const k of Object.keys(r.headers || {})) headers[k] = String(r.headers[k]);
+    return {
+      method: String(r.method || 'GET').toUpperCase(),
+      url: absolutize(String(r.url || '')),
+      status: status >= 200 && status <= 599 ? status : 200,
+      statusText: String(r.statusText || ''),
+      headers,
+      body: r.body == null ? '' : String(r.body),
+    };
+  }
+
+  function overrideResponse(o) {
+    const body = o.status === 204 || o.status === 205 || o.status === 304 ? null : o.body;
+    let res;
+    try {
+      res = new Response(body, { status: o.status, statusText: o.statusText, headers: o.headers });
+    } catch {
+      res = new Response(body, { status: o.status });
+    }
+    try { Object.defineProperty(res, 'url', { value: o.url }); } catch {}
+    return res;
+  }
+
+  function overrideHeaderValue(o, name) {
+    const want = String(name).toLowerCase();
+    for (const k of Object.keys(o.headers)) if (k.toLowerCase() === want) return o.headers[k];
+    return null;
+  }
+
+  const XHR_OVERRIDE_PROPS = ['status', 'statusText', 'responseText', 'response', 'responseURL', 'getResponseHeader', 'getAllResponseHeaders'];
+
+  function xhrProtoGetter(name) {
+    for (let p = XMLHttpRequest.prototype; p; p = Object.getPrototypeOf(p)) {
+      const d = Object.getOwnPropertyDescriptor(p, name);
+      if (d) return d.get || null;
+    }
+    return null;
+  }
+
+  function clearXhrOverride(xhr) {
+    if (!xhr.__netlensOverride) return;
+    xhr.__netlensOverride = null;
+    for (const k of XHR_OVERRIDE_PROPS) { try { delete xhr[k]; } catch {} }
+  }
+
+  function applyXhrOverride(xhr, o) {
+    const state = xhrProtoGetter('readyState');
+    const rs = () => (state ? state.call(xhr) : 4);
+    const passthrough = (name, minState, value) => {
+      const get = xhrProtoGetter(name);
+      Object.defineProperty(xhr, name, {
+        configurable: true,
+        get() { return rs() >= minState ? value() : get && get.call(xhr); },
+      });
+    };
+    passthrough('status', 2, () => o.status);
+    passthrough('statusText', 2, () => o.statusText);
+    passthrough('responseURL', 2, () => o.url);
+    passthrough('responseText', 3, () => o.body);
+    passthrough('response', 4, () => {
+      if (xhr.responseType !== 'json') return o.body;
+      try { return JSON.parse(o.body); } catch { return null; }
+    });
+    const origGet = xhr.getResponseHeader;
+    const origAll = xhr.getAllResponseHeaders;
+    Object.defineProperty(xhr, 'getResponseHeader', {
+      configurable: true,
+      value(name) { return rs() >= 2 ? overrideHeaderValue(o, name) : origGet.call(xhr, name); },
+    });
+    Object.defineProperty(xhr, 'getAllResponseHeaders', {
+      configurable: true,
+      value() {
+        if (rs() < 2) return origAll.call(xhr);
+        return Object.keys(o.headers).map((k) => `${k.toLowerCase()}: ${o.headers[k]}\r\n`).join('');
+      },
+    });
+    xhr.__netlensOverride = o;
+  }
+
+  function listOverrides() {
+    return [...overrides.values()].map((o) => ({ method: o.method, url: o.url, status: o.status }));
+  }
+
+  const OVERRIDE_STORE = '__netlens_overrides';
+
+  function persistOverrides() {
+    if (overrides.size) sessionStorage.setItem(OVERRIDE_STORE, JSON.stringify([...overrides.values()]));
+    else sessionStorage.removeItem(OVERRIDE_STORE);
+  }
+
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(OVERRIDE_STORE) || '[]');
+    for (const raw of Array.isArray(saved) ? saved.slice(0, MAX_OVERRIDES) : []) {
+      const o = sanitizeOverride(raw);
+      overrides.set(overrideKey(o.method, o.url), o);
+    }
+  } catch {}
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const d = event.data;
+    if (!d || d.__netlens_override !== true) return;
+    const rid = d.rid;
+    let result;
+    try {
+      if (d.op === 'set') {
+        const o = sanitizeOverride(d.override);
+        const key = overrideKey(o.method, o.url);
+        if (!overrides.has(key) && overrides.size >= MAX_OVERRIDES) {
+          throw new Error(`At most ${MAX_OVERRIDES} overrides can be active. Clear some first.`);
+        }
+        const prev = overrides.get(key);
+        overrides.set(key, o);
+        try {
+          persistOverrides();
+        } catch {
+          if (prev) overrides.set(key, prev); else overrides.delete(key);
+          throw new Error('Too large to keep across a reload. Trim the body and push again.');
+        }
+      } else if (d.op === 'clear') {
+        if (d.method || d.url) overrides.delete(overrideKey(d.method, d.url));
+        else overrides.clear();
+        try { persistOverrides(); } catch {}
+      }
+      result = { ok: true, overrides: listOverrides() };
+    } catch (err) {
+      result = { ok: false, error: (err && err.message) || String(err), overrides: listOverrides() };
+    }
+    try { window.postMessage({ __netlens_override_result: true, rid, result }, '*'); } catch {}
   });
 
   // ---------------------------------------------------------------- fetch
@@ -251,7 +498,30 @@
     const startedAt = Date.now();
 
     // Call through immediately  the page gets the untouched promise.
-    const promise = origFetch.apply(this, arguments);
+    const override = findOverride(method, url);
+    const promise = override ? Promise.resolve(overrideResponse(override)) : origFetch.apply(this, arguments);
+
+    // DevTools lists a request the moment it is sent. The panel swaps this
+    // placeholder out by id once the response is in.
+    enqueue({
+      id,
+      kind: 'fetch',
+      method: String(method).toUpperCase(),
+      url: absolutize(url),
+      startedAt,
+      requestHeaders: reqHeaders,
+      requestBody: reqBody,
+      requestBodyTruncated: reqBodyTruncated,
+      credentials,
+      mode,
+      redirect,
+      overridden: !!override,
+      pending: true,
+      status: null,
+      duration: 0,
+      responseHeaders: {},
+      responseBody: PENDING_BODY,
+    });
 
     promise.then(
       (res) => {
@@ -263,7 +533,8 @@
         // stream and buffers the whole response with nothing draining it.
         const ct = res.headers.get('content-type') || '';
         let cloned = null;
-        if (isReadableBody(ct)) {
+        const isStream = STREAM_CT.test(ct) && !!res.body;
+        if (isReadableBody(ct) || isStream) {
           try { cloned = res.clone(); } catch {}
         }
 
@@ -287,9 +558,13 @@
               credentials,
               mode,
               redirect,
+              overridden: !!override,
               responseHeaders,
               contentType: ct,
             };
+            if (isStream && cloned && drainStream(cloned, { ...base, headersMs: base.duration }, start)) {
+              return;
+            }
             if (isReadableBody(ct)) {
               // No clone means the body was unreachable — still record the
               // request rather than dropping the entry entirely.
@@ -330,8 +605,10 @@
           responseBody: null,
           responseSize: 0,
           failed: true,
+          // The page cancelled this itself (AbortController, a superseded
+          // type-ahead call). That is not a failure worth alerting on.
+          aborted: !!err && err.name === 'AbortError',
         });
-       
       }
     );
 
@@ -346,6 +623,21 @@
 
   XHRp.open = function (method, url) {
     try {
+      // open() on an in-flight XHR cancels it without firing loadend, so its
+      // placeholder would stay pending forever.
+      const prev = this.__netlens;
+      if (prev && prev.id && !prev.done) {
+        enqueue({
+          ...xhrRequestFields(prev),
+          status: 0,
+          statusText: 'Cancelled (XHR reopened)',
+          duration: now() - prev.start,
+          responseHeaders: {},
+          responseBody: null,
+          responseSize: 0,
+          failed: true,
+        });
+      }
       this.__netlens = {
         method: String(method || 'GET').toUpperCase(),
         url: absolutize(url),
@@ -381,6 +673,7 @@
       requestBody: m.requestBody,
       requestBodyTruncated: m.requestBodyTruncated,
       credentials: m.credentials,
+      overridden: !!m.overridden,
     };
   }
 
@@ -393,28 +686,23 @@
       meta.requestBody = serializeRequestBody(body);
       meta.requestBodyTruncated = typeof body === 'string' && body.length > MAX_BODY;
       meta.credentials = this.withCredentials ? 'include' : 'same-origin';
+      const override = findOverride(meta.method, meta.url);
+      const rt = this.responseType;
+      clearXhrOverride(this);
+      meta.overridden = !!override && meta.method === 'GET' && (rt === '' || rt === 'text' || rt === 'json');
+      if (meta.overridden) applyXhrOverride(this, override);
 
-      // loadend fires only when the server closes the connection, and some
-      // servers hold even the headers back until then, so a long search would
-      // stay invisible for minutes. Send a placeholder from send() time that
-      // the panel swaps out by id on loadend; the delay spares fast requests
-      // a second message.
-      setTimeout(() => {
-        if (this.__netlens !== meta || meta.done) return;
-        try {
-          const headersIn = this.readyState >= 2;
-          enqueue({
-            ...xhrRequestFields(meta),
-            pending: true,
-            status: this.status || null,
-            statusText: this.statusText,
-            duration: now() - meta.start,
-            responseHeaders: headersIn ? xhrResponseHeaders(this) : {},
-            responseBody: '[pending, response appears when the request finishes]',
-            contentType: (headersIn && this.getResponseHeader('content-type')) || '',
-          });
-        } catch {}
-      }, 1000);
+      // loadend fires only when the server closes the connection, so without
+      // a placeholder from send() time the row lags DevTools by the whole
+      // round trip. The panel swaps it out by id on loadend.
+      enqueue({
+        ...xhrRequestFields(meta),
+        pending: true,
+        status: null,
+        duration: 0,
+        responseHeaders: {},
+        responseBody: PENDING_BODY,
+      });
 
       // Bind loadend exactly once per XHR instance. A reused XHR (open+send
       // called again on the same object — some hand-rolled wrappers and
@@ -427,6 +715,9 @@
       // closing over `meta` keeps a single listener always correctly paired.
       if (!this.__netlensBound) {
         this.__netlensBound = true;
+        this.addEventListener('abort', () => {
+          if (this.__netlens) this.__netlens.aborted = true;
+        });
         this.addEventListener('loadend', () => {
           const m = this.__netlens;
           if (!m) return;
@@ -464,6 +755,7 @@
               truncated,
               contentType: ct,
               failed: this.status === 0,
+              aborted: !!m.aborted,
             });
           } catch {}
         });

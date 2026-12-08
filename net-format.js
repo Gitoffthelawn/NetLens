@@ -16,6 +16,9 @@ function fmtSize(bytes) {
 }
 
 function statusClass(d) {
+  // Cancelled by the page itself, so neither a failure nor a status class
+  // any toast filter is keyed on.
+  if (d.aborted) return 'aborted';
   if (d.failed || d.status === 0) return 'failed';
   if (d.status >= 500) return 's5xx';
   if (d.status >= 400) return 's4xx';
@@ -30,6 +33,7 @@ function isError(d) {
   // frame is just payload and is never an error by itself.
   if (d.kind === 'ws') return d.event === 'error' || (d.event === 'close' && d.wasClean === false);
   if (d.kind === 'wsframe') return false;
+  if (d.aborted) return false;
   return d.failed || d.status === 0 || d.status >= 400;
 }
 
@@ -42,7 +46,9 @@ function isLog(d) {
 }
 
 function isApi(d) {
-  return /json|xml|graphql|text\/plain/i.test(d.contentType || '');
+  const ct = d.contentType || '';
+  if (/^(image|font|audio|video)\/|text\/css|javascript|ecmascript|wasm|source-?map/i.test(ct)) return false;
+  return !(/text\/x-component/i.test(ct) && d.method === 'GET');
 }
 
 // Hard, measurable signals only — no guessing that request X caused error Y.
@@ -188,7 +194,9 @@ function buildUrlTest(src) {
   if (re) {
     try {
       const compiled = new RegExp(re[1], re[2]);
-      return (url) => compiled.test(url);
+      // A g or y flag makes test() resume from lastIndex, so the same regex
+      // would match one request and miss the next identical one.
+      return (url) => { compiled.lastIndex = 0; return compiled.test(url); };
     } catch {}
   }
   const needle = src.toLowerCase();
@@ -209,7 +217,7 @@ function urlAllows(settings, url) {
 // An unlisted method (PROPFIND, custom verbs) passes unless explicitly unticked.
 function toastMatch(d, settings) {
   const s = settings;
-  if (!s || !s.enabled || d.kind === 'log') return false;
+  if (!s || !s.enabled || d.kind === 'log' || d.aborted) return false;
   if (!isApi(d) && !d.failed) return false;
   if (s.methods[d.method] === false) return false;
   if (s.gqlMutationsOnly && isGraphql(d) && !isGqlMutation(d)) return false;

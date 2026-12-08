@@ -1,7 +1,7 @@
 const assert = require('assert');
 const {
   DEFAULT_TOAST_SETTINGS, TOAST_PRESETS, TOAST_METHODS, TOAST_METHOD_GROUPS,
-  normalizeToastSettings, buildUrlTest, toastMatch,
+  normalizeToastSettings, buildUrlTest, toastMatch, isError, statusClass,
 } = require('./net-format.js');
 
 const on = (preset, over) => normalizeToastSettings({ enabled: true, ...TOAST_PRESETS[preset], ...over });
@@ -93,4 +93,33 @@ for (const method of TOAST_METHODS) {
 assert.ok(!TOAST_METHODS.includes('OPTIONS'));
 assert.strictEqual(toastMatch({ ...postJson, method: 'OPTIONS' }, on('all')), true); // unlisted verb still passes
 
+// A g or y flag keeps lastIndex between calls; the same URL must keep matching
+for (const src of ['/api/g', '/https/y', '/API/gi']) {
+  const test = buildUrlTest(src);
+  for (let i = 0; i < 4; i++) assert.strictEqual(test('https://x.test/api/users'), true, `${src} call ${i}`);
+}
+assert.strictEqual(buildUrlTest('/orders/g')('https://x.test/api/users'), false);
+
+// A request the page cancelled itself is not a failure: no toast under any
+// preset, not an error, and its own status class
+const aborted = { ...netFail, statusText: 'The user aborted a request.', aborted: true };
+assert.strictEqual(toastMatch(aborted, on('errors')), false);
+assert.strictEqual(toastMatch(aborted, on('all')), false);
+assert.strictEqual(isError(aborted), false);
+assert.strictEqual(isError(netFail), true);
+assert.strictEqual(statusClass(aborted), 'aborted');
+assert.strictEqual(statusClass(netFail), 'failed');
+
 console.log('toast filter: all assertions passed');
+
+{
+  const { isApi } = require('./net-format.js');
+  const rsc = { kind: 'fetch', method: 'GET', url: 'https://x.test/?_rsc=1', status: 200, contentType: 'text/x-component' };
+  assert.strictEqual(isApi({ ...rsc, method: 'POST' }), true);
+  assert.strictEqual(isApi(rsc), false);
+  assert.strictEqual(isApi({ ...rsc, contentType: 'application/x-protobuf' }), true);
+  assert.strictEqual(isApi({ ...rsc, contentType: undefined }), true);
+  assert.strictEqual(isApi({ ...rsc, contentType: 'text/html; charset=utf-8' }), true);
+  assert.strictEqual(isApi({ ...rsc, contentType: 'image/png' }), false);
+  assert.strictEqual(isApi({ ...rsc, contentType: 'application/javascript' }), false);
+}

@@ -25,7 +25,7 @@ const BASE_PORT = Number(process.env.NETLENS_MCP_PORT) || 17373;
 // Each AI client spawns its own copy of this server. Instead of fighting over
 // one port, a copy takes the first free one in this span; the extension dials
 // every port in it. Keep in sync with MCP_PORT_SPAN in mcp-bridge.js.
-const PORT_SPAN = 5;
+const PORT_SPAN = 15;
 const HOME = process.env.NETLENS_MCP_HOME || path.join(os.homedir(), '.netlens-mcp');
 const TOKEN_FILE = path.join(HOME, 'token');
 const CALL_TIMEOUT_MS = 35000; // the page-side replay gives up at 30s
@@ -158,12 +158,19 @@ function onConnection(ws) {
   });
 }
 
+// How the user can print the token again: through npx when this copy was
+// installed from npm, or straight from the checkout otherwise.
+function tokenCommand() {
+  if (__dirname.split(path.sep).includes('node_modules')) return 'npx -y @armstain/netlens-mcp --token';
+  return `node ${path.join(__dirname, 'server.js')} --token`;
+}
+
 function notConnectedMessage() {
   if (bindError) return bindError;
   return [
     'The NetLens extension is not connected.',
     'In the browser: open the NetLens side panel → Settings (gear) → "AI access (MCP)",',
-    `turn it on, and paste this server's token (run \`node ${path.join(__dirname, 'server.js')} --token\`).`,
+    `turn it on, and paste this server's token (run \`${tokenCommand()}\`).`,
     `The base port there must be ${BASE_PORT} (this server listens on ${port || 'no port yet'}). The extension retries every few seconds.`,
   ].join(' ');
 }
@@ -274,7 +281,7 @@ tool('replay_request', {
     id: z.union([z.number(), z.string()]).describe('Entry id from list_requests to use as the template.'),
     url: z.string().optional().describe('Replacement URL.'),
     method: z.string().optional().describe('Replacement HTTP method.'),
-    headers: z.record(z.string()).optional().describe('Headers merged over the original ones.'),
+    headers: z.record(z.string(), z.string()).optional().describe('Headers merged over the original ones.'),
     body: z.string().optional().describe('Replacement request body.'),
     max_body_chars: z.number().int().min(100).max(2000000).optional(),
   },
@@ -296,6 +303,56 @@ tool('replay_request', {
   const shaped = lib.detail({ ...res, id: `replay-of-${entry.id}`, kind: 'fetch', startedAt: Date.now() }, { maxBodyChars: a.max_body_chars });
   delete shaped.curl;
   return { tab, original: { id: entry.id, status: entry.status }, replay: shaped };
+});
+
+tool('override_response', {
+  title: 'Override a response in the page',
+  description: 'Make the page receive a substituted response for its own fetch/XHR calls to one method + URL, without touching the server, so you can see how the UI handles different data, errors or empty states. By default the tab reloads so the page fetches again and shows the result. It stays active in that tab across reloads until clear_overrides is called or the tab closes. Pass op "list" to see active overrides. Off unless the user has enabled "Allow response overrides" in NetLens settings.',
+  inputSchema: {
+    tab_id: tabIdArg,
+    op: z.enum(['set', 'list']).optional().describe('Default "set".'),
+    id: z.union([z.number(), z.string()]).optional().describe('Captured entry from list_requests to use as the template for method, URL, status, headers and body.'),
+    url: z.string().optional().describe('URL to match. Required when no id is given.'),
+    method: z.string().optional().describe('Method to match. Default GET or the template\'s. XHR calls are only overridden for GET; fetch calls for any method.'),
+    status: z.number().int().min(200).max(599).optional().describe('Response status. Default the template\'s, else 200.'),
+    headers: z.record(z.string(), z.string()).optional().describe('Response headers merged over the template\'s.'),
+    body: z.string().optional().describe('Response body. Default the template\'s captured body.'),
+    reload: z.boolean().optional().describe('Reload the tab after arming so the page picks it up. Default true.'),
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+}, async (a) => {
+  if (a.op === 'list') {
+    const res = await callExtension('override', { tabId: a.tab_id, op: 'list' });
+    return { tab: res.tab, overrides: res.overrides };
+  }
+  let entry = null;
+  let tab = null;
+  if (a.id != null) {
+    ({ tab, entry } = await findEntry(a.tab_id, a.id));
+    if (entry.kind !== 'fetch' && entry.kind !== 'xhr') throw new Error('Only fetch/XHR responses can be overridden.');
+  }
+  const url = a.url || (entry && entry.url);
+  if (!url) throw new Error('Pass an id from list_requests or a url.');
+  const override = lib.overrideFrom(entry, a);
+  const res = await callExtension('override', { tabId: tab ? tab.id : a.tab_id, op: 'set', override, reload: a.reload !== false });
+  if (!res || !res.ok) throw new Error((res && res.error) || 'Override failed');
+  return { tab: res.tab, reloaded: res.reloaded, armed: { method: override.method, url: override.url, status: override.status }, overrides: res.overrides };
+});
+
+tool('clear_overrides', {
+  title: 'Clear response overrides',
+  description: 'Remove response overrides set with override_response. Pass method and url to clear one, or neither to clear all for the tab. Reloads the tab by default so the page shows real data again.',
+  inputSchema: {
+    tab_id: tabIdArg,
+    url: z.string().optional(),
+    method: z.string().optional(),
+    reload: z.boolean().optional().describe('Default true.'),
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+}, async (a) => {
+  const res = await callExtension('override', { tabId: a.tab_id, op: 'clear', method: a.url ? (a.method || 'GET') : undefined, url: a.url, reload: a.reload !== false });
+  if (!res || !res.ok) throw new Error((res && res.error) || 'Clear failed');
+  return { tab: res.tab, reloaded: res.reloaded, overrides: res.overrides };
 });
 
 tool('get_page_styles', {
@@ -324,4 +381,5 @@ mcp.connect(new StdioServerTransport()).catch((err) => {
   log('failed to start MCP transport:', err);
   process.exit(1);
 });
+process.stdin.on('end', () => process.exit(0));
 log(`token file: ${process.env.NETLENS_MCP_TOKEN ? '(from NETLENS_MCP_TOKEN)' : TOKEN_FILE}`);

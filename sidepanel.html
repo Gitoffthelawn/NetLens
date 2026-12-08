@@ -5,25 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetLens</title>
   <link rel="stylesheet" href="sidepanel.css" />
+  <script src="theme.js"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="pulse" id="pulse" title="Capture activity"></span>
       <span class="brand-name">NetLens</span>
-      <span class="credit">by Adnan</span>
-      <span class="count" id="count">0</span>
+      <span class="version" id="version"></span>
     </div>
     <div class="controls">
-      <button id="revealBtn" class="icon-btn" title="Reveal API Source (click element on page)" aria-label="Reveal API Source"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button id="revealBtn" class="icon-btn" title="Reveal API source: click a value on the page to see which response it came from" aria-label="Reveal API Source"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><ellipse cx="16" cy="5" rx="6" ry="2.5"/><path d="M10 5v6c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V5"/><path d="M10 8c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5"/><path d="M3 11l4.5 10.5 1.6-4.4 4.4-1.6z"/></svg></button>
       <button id="inspectBtn" class="icon-btn" title="Inspect an element on the page" aria-label="Inspect element"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="7"/><line x1="12" y1="1" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="23"/><line x1="1" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="23" y2="12"/></svg></button>
-      <button id="paletteBtn" class="icon-btn" title="Scan page fonts and colours" aria-label="Page styles"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="9" r="1.4" fill="currentColor"/><circle cx="15" cy="9" r="1.4" fill="currentColor"/><circle cx="9.5" cy="14.5" r="1.4" fill="currentColor"/><path d="M14 13.5c2 0 3.2 1 3.2 2.3S16 18 14.6 18"/></svg></button>
-      <button id="storageBtn" class="icon-btn" title="View storage (sessionStorage, cookies)" aria-label="View storage" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg></button>
+      <button id="paletteBtn" class="icon-btn" title="Scan page fonts and colours" aria-label="Page styles"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><circle cx="13.5" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="17.5" cy="10.5" r="1" fill="currentColor" stroke="none"/><circle cx="6.5" cy="12.5" r="1" fill="currentColor" stroke="none"/><circle cx="8.5" cy="7.5" r="1" fill="currentColor" stroke="none"/></svg></button>
       <button id="diagBtn" class="icon-btn" title="Diagnostics" aria-label="Diagnostics" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10.29 3.86l-8.18 14.14A2 2 0 0 0 3.82 21h16.36a2 2 0 0 0 1.71-3l-8.18-14.14a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span id="diagBadge" class="icon-badge" hidden>0</span></button>
-      <button id="historyBtn" class="icon-btn" title="Saved sessions" aria-label="Saved sessions"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></button>
+      <button id="historyBtn" class="icon-btn" title="Saved sessions" aria-label="Saved sessions"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></button>
       <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
-      <button id="pauseBtn" class="icon-btn" title="Pause capture" aria-label="Pause capture"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button>
-      <button id="clearBtn" class="icon-btn" title="Clear requests" aria-label="Clear requests"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg></button>
+      <button id="pauseBtn" class="icon-btn" title="Pause capture" aria-label="Pause capture"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/></svg></button>
+      <button id="clearBtn" class="icon-btn" title="Clear requests" aria-label="Clear requests"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g transform="translate(-2 -1) rotate(-30 12 12)"><line x1="12" y1="2" x2="12" y2="9"/><rect x="8" y="9" width="8" height="4" rx="1"/><path d="M8 13l-2 8h12l-2-8"/><path d="M10 16l-.6 5"/><path d="M14 16l.6 5"/></g></svg></button>
     </div>
   </header>
 
@@ -85,17 +84,6 @@
     </div>
   </div>
 
-  <div id="storagePanel" class="decoder-panel" hidden>
-    <div class="decoder-panel-head">
-      <span>Storage — <span id="storageOrigin"></span></span>
-      <div class="detail-actions" style="padding:0;">
-        <button id="storageRefreshBtn" class="mini-btn" type="button">Refresh</button>
-        <button id="storagePanelClose" class="icon-btn" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
-      </div>
-    </div>
-    <div id="storageSections" class="storage-sections"></div>
-  </div>
-
   <div id="diagPanel" class="decoder-panel" hidden>
     <div class="decoder-panel-head">
       <span>Diagnostics</span>
@@ -122,29 +110,44 @@
       <span>Settings</span>
       <button id="settingsPanelClose" class="icon-btn" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
-    <p class="decoder-panel-desc">Page toasts fire on the page itself, so you see traffic without opening this panel. They respect these rules only — the filter bar above is for this list.</p>
+    <div class="scope-group set-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" class="set-tab-btn active" role="tab" aria-selected="true" data-set-tab="general">General</button>
+      <button type="button" class="set-tab-btn" role="tab" aria-selected="false" data-set-tab="toasts">Toasts</button>
+      <button type="button" class="set-tab-btn" role="tab" aria-selected="false" data-set-tab="ai">AI</button>
+      <button type="button" class="set-tab-btn" role="tab" aria-selected="false" data-set-tab="shortcuts">Shortcuts</button>
+    </div>
 
     <div class="settings-body">
+     <div class="set-tab" data-tab="general">
+      <div class="set-group">
+        <div class="set-label-row">
+          <div class="set-label">Theme</div>
+        </div>
+        <label class="set-row">
+          <select id="setTheme">
+            <option value="system">System (default)</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+      </div>
       <div class="set-group">
         <div class="set-label-row">
           <div class="set-label">Toolbar</div>
         </div>
-        <label class="set-row">
-          <input type="checkbox" id="setShowDiag" />
-          <span>Show Diagnostics button</span>
+        <label class="set-row set-master">
+          <input type="checkbox" id="setMinimal" />
+          <span>Minimal toolbar <span class="set-hint-inline">hide everything optional</span></span>
         </label>
-        <label class="set-row">
-          <input type="checkbox" id="setShowStorage" />
-          <span>Show View storage button</span>
-        </label>
+        <div class="set-grid" id="setToolbarItems"></div>
       </div>
 
       <div class="set-group">
         <div class="set-label-row">
-          <div class="set-label">Custom decoders</div>
+          <div class="set-label">Decoding rules</div>
         </div>
         <div class="set-row">
-          <button type="button" id="openDecodersBtn" class="mini-btn">Manage custom decoders…</button>
+          <button type="button" id="openDecodersBtn" class="mini-btn">Manage decoding rules…</button>
         </div>
       </div>
 
@@ -168,15 +171,20 @@
             <option value="204800">200 KB (default)</option>
             <option value="1048576">1 MB</option>
             <option value="5242880">5 MB</option>
+            <option value="10485760">10 MB</option>
+            <option value="20971520">20 MB</option>
+            <option value="52428800">50 MB</option>
           </select>
         </label>
         <div class="trunc-note" id="setMaxBodyWarn" hidden>⚠ Larger limits use more memory and can slow the panel on big responses. Applies to new requests.</div>
       </div>
+     </div>
 
+     <div class="set-tab" data-tab="ai" hidden>
       <div class="set-group set-global">
         <div class="set-label-row">
           <div class="set-label">AI access (MCP)</div>
-          <button type="button" class="set-info" tabindex="0" title="Lets an AI agent in your editor (Claude Code, Cursor, Claude Desktop…) read what NetLens captured, through the NetLens MCP server in the mcp/ folder. The extension connects to that server on 127.0.0.1 only, and both sides must hold the same token. Credential headers are redacted unless the agent asks for them.">i</button>
+          <button type="button" class="set-info" tabindex="0" title="Lets an AI agent in your editor (Claude Code, Cursor, Claude Desktop…) read what NetLens captured, through the NetLens MCP server (npm package @armstain/netlens-mcp). The extension connects to that server on 127.0.0.1 only, and both sides must hold the same token. Credential headers are redacted unless the agent asks for them.">i</button>
         </div>
         <label class="set-row">
           <input type="checkbox" id="setMcpEnabled" />
@@ -185,7 +193,7 @@
         <div id="setMcpServers"></div>
         <label class="set-field set-field-wide">
           <span>Token</span>
-          <input type="password" id="setMcpToken" placeholder="node mcp/server.js --token" autocomplete="off" spellcheck="false" />
+          <input type="password" id="setMcpToken" placeholder="npx -y @armstain/netlens-mcp --token" autocomplete="off" spellcheck="false" />
         </label>
         <label class="set-field">
           <span>Base port</span>
@@ -195,7 +203,15 @@
           <input type="checkbox" id="setMcpReplay" />
           <span>Allow replay <span class="set-hint-inline">agent can resend requests as you</span></span>
         </label>
+        <label class="set-row">
+          <input type="checkbox" id="setMcpOverride" />
+          <span>Allow response overrides <span class="set-hint-inline">agent can change what the page receives until reload</span></span>
+        </label>
       </div>
+     </div>
+
+     <div class="set-tab" data-tab="toasts" hidden>
+      <p class="decoder-panel-desc">Page toasts fire on the page itself, so you see traffic without opening this panel. They respect these rules only — the filter bar above is for this list.</p>
 
       <label class="set-row set-master">
         <input type="checkbox" id="setEnabled" />
@@ -296,8 +312,12 @@
         <button type="button" class="set-info" tabindex="0" title="Shows the first ~120 characters of the response body right in the collapsed toast, flattened to one line. Click the toast for the full, pretty-printed body regardless of this setting.">i</button>
       </label>
 
-      <div class="set-divider"></div>
+      <div class="set-actions">
+        <button type="button" id="setTestToast" class="mini-btn" title="Preview a toast on the page right now, whatever the filters say">Send test toast</button>
+      </div>
+     </div>
 
+     <div class="set-tab" data-tab="shortcuts" hidden>
       <div class="set-group set-shortcuts">
         <div class="set-label-row">
           <div class="set-label">Keyboard Shortcuts</div>
@@ -317,43 +337,55 @@
           <button type="button" id="openShortcutsBtn" class="mini-btn" title="Open Chrome extension shortcuts settings">Configure Chrome global shortcuts &rarr;</button>
         </div>
       </div>
+     </div>
 
+      <div class="set-divider"></div>
       <div class="set-actions">
-        <button type="button" id="setTestToast" class="mini-btn" title="Preview a toast on the page right now, whatever the filters say">Send test toast</button>
         <button type="button" id="setReset" class="mini-btn">Reset to defaults</button>
+        <span class="set-about">Made by <a href="https://github.com/Armstain" target="_blank" rel="noopener">Adnan</a> · <a href="https://github.com/Armstain/NetLens" target="_blank" rel="noopener">GitHub</a> · <a href="https://armstain.github.io/netlens-website/" target="_blank" rel="noopener">Website</a> · <a href="https://github.com/Armstain/NetLens/issues" target="_blank" rel="noopener">Report an issue</a></span>
       </div>
     </div>
   </div>
 
   <div id="decoderPanel" class="decoder-panel" hidden>
     <div class="decoder-panel-head">
-      <span>My Custom Decoders</span>
+      <span>Decoding Rules</span>
       <button id="decoderPanelClose" class="icon-btn" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
-    <p class="decoder-panel-desc">Decoders you save here run automatically next to the built-in ones (Base64, JWT, Hex…) and also show up in every request's "Manual Decode" dropdown.</p>
+    <p class="decoder-panel-desc">NetLens already detects Base64, Base64URL, JWT, Hex, URL and Unicode escapes, LZString and Caesar-shifted LZString by itself. Add a rule when a site uses its own scheme: rules run first, only on requests whose URL matches.</p>
     <div id="decoderList" class="decoder-list"></div>
     <form id="decoderForm" class="decoder-form">
-      <input id="decoderName" type="text" placeholder="Decoder name (e.g. Auth Token)" autocomplete="off" required />
-      <div class="decoder-type-toggle">
-        <label><input type="radio" name="decoderType" value="chain" checked /> Chain of built-in steps</label>
-        <label id="decoderTypeFunction"><input type="radio" name="decoderType" value="function" /> Custom JS function</label>
+      <div id="decoderFormTitle" class="decoder-form-title">New rule</div>
+      <label class="decoder-field"><span>Name</span>
+        <input id="decoderName" type="text" placeholder="e.g. Plans API" autocomplete="off" required />
+      </label>
+      <label class="decoder-field"><span>Applies to</span>
+        <input id="decoderMatch" type="text" placeholder="api.example.com/plans/*" autocomplete="off" spellcheck="false" />
+      </label>
+      <div class="decoder-hint">Part of a URL, or a pattern with * such as <code>*.example.com/api/*</code>. Leave empty for every site. A JS function rule only runs on its own when this is set; with it empty, use it from <em>Decode a value by hand</em>.</div>
+      <div class="decoder-type-toggle" role="radiogroup" aria-label="Rule type">
+        <label><input type="radio" name="decoderType" value="chain" checked /> Steps</label>
+        <label id="decoderTypeFunction"><input type="radio" name="decoderType" value="function" /> JS function</label>
       </div>
       <div id="decoderChainGroup" class="decoder-type-group">
         <div class="decoder-type-group-inner">
-          <div class="decoder-hint">Use this if your data is standard encodings stacked together (e.g. Base64 of a JSON string). Not for a made-up cipher — use "Custom JS function" for that.</div>
           <div id="decoderChainSteps" class="decoder-chain-steps"></div>
-          <div class="decoder-hint">Check the steps your data goes through. They run in the order listed above, top to bottom.</div>
+          <div class="decoder-hint">Add steps in the order they undo the encoding, outermost first (e.g. Caesar shift, then LZString).</div>
         </div>
       </div>
       <div id="decoderCodeGroup" class="decoder-type-group is-collapsed">
         <div class="decoder-type-group-inner">
-          <div class="decoder-hint">Use this for your own scheme (e.g. a Caesar shift). Write a JS function body that takes the raw string as <code>input</code> and <code>return</code>s the decoded value.</div>
-          <textarea id="decoderCode" class="decoder-code" placeholder="return input.split('').reverse().join('');"></textarea>
-          <div class="decoder-hint">Runs in an isolated worker with no access to the page, tabs, or extension storage.</div>
+          <div class="decoder-hint">Function body that receives the raw string as <code>input</code> and <code>return</code>s the decoded value. Runs in an isolated sandbox with no access to the page, tabs or extension storage.</div>
+          <textarea id="decoderCode" class="decoder-code" placeholder="return input.split('').reverse().join('');" spellcheck="false"></textarea>
         </div>
       </div>
+      <label class="decoder-field"><span>Test with a sample</span>
+        <textarea id="decoderSample" class="manual-input" placeholder="Paste a value from a request to preview the result" spellcheck="false"></textarea>
+      </label>
+      <div id="decoderTestOut" class="manual-output" aria-live="polite"></div>
       <div class="decoder-form-actions">
-        <button type="submit" class="mini-btn">Save Decoder</button>
+        <button type="button" id="decoderCancel" class="mini-btn" hidden>Cancel</button>
+        <button type="submit" id="decoderSubmit" class="mini-btn">Save rule</button>
       </div>
     </form>
   </div>
@@ -381,10 +413,13 @@
     <p class="empty-hint">Clear the search box or the checkboxes above to see everything again.</p>
   </div>
 
+  <footer class="statusbar"><span id="count">0 requests</span></footer>
+
   <script src="lz-string.js"></script>
   <script src="decoders.js"></script>
   <script src="css-format.js"></script>
   <script src="net-format.js"></script>
+  <script src="stream-format.js"></script>
   <script src="store.js"></script>
   <script src="provenance.js"></script>
   <script src="sidepanel.js"></script>

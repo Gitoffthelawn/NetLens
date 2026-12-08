@@ -1,8 +1,99 @@
 # Changelog
 
-## Unreleased
+## 7.6
+
+- Light theme. Settings → General → Theme picks System (the default, follows the OS), Dark or Light. The panel opens in the saved theme without a flash.
+- Every hardcoded colour in the panel is now a theme token, so highlights, confidence badges, SSR and match colours, diffs and log levels all adapt to the theme.
+- Dropdowns share one style with a themed chevron and hover state.
+- New toolbar icons: a broom for Clear, outlined pause and play for capture, a palette for Page styles and a history clock for Saved sessions.
+- `npm run package` builds both store zips, `dist/netlens-chrome-<version>.zip` and `dist/netlens-firefox-<version>.zip`. The Firefox manifest drops the Chrome-only `side_panel`, `sidePanel` permission and service worker.
+
+## 7.5
+
+- The MCP server is packaged for npm as `@armstain/netlens-mcp`. Setup no longer needs a clone: `npx -y @armstain/netlens-mcp --token` prints the token, and AI clients start the server with `npx -y @armstain/netlens-mcp`. Running `mcp/server.js` from a checkout still works.
+- The server's "not connected" help names the npx command when it was installed from npm.
+- A `publish-mcp` workflow publishes the server to npm, with provenance, when an `mcp-v<version>` tag is pushed.
+- MCP server 0.1.1 moves to zod 4, clearing the dependency audit (a high-severity zod memory issue, plus transitive fixes that fresh installs already pick up).
+- The MCP server exits when its AI client goes away instead of staying in the background on its port.
+- Reveal API source tries every kind of match on each field and keeps the best one, so a formatted date like "Sep 21, 2026" now finds `2026-09-21`, and attribute matches are no longer skipped for longer text.
+- Reveal no longer matches part of a date: "21", "Sep" or "2026" don't point at every date field.
+- Short values ("1", "No", "OK", numbers under 1000) show as Low unless a label, class or neighbouring field backs them up.
+- Attribute matches need a whole path segment, so `data-testid="hotel-card"` no longer matches a field holding "card".
+- A card's confidence comes from its strongest field. Several weak matches no longer add up to a HIGH MATCH.
+- Inspect CSS no longer lists layout values the page never wrote: `width`, `height`, `top/right/bottom/left`, auto margins and transform/perspective origins only appear when a stylesheet or inline style sets them.
+- Inspect compares each element against a clean one with the same `type`, `href`, `open` and `hidden` attributes, so links no longer show the browser's link colour and cursor, and checkboxes aren't compared against a text box.
+- Children of flex and grid containers (and floated or absolutely positioned elements) no longer show a `display: block` the browser applied itself.
+- CSS variables an element only inherits from its parent are no longer listed on every element.
+- When a page stops the clean comparison frame from working, Inspect now says so instead of silently showing every property.
+
+- Decoders are now **decoding rules**: each one can be limited to a URL pattern, and can be edited instead of only deleted. The rule form previews its result live on a pasted sample.
+- Auto-detect tries stacks of up to three encodings and keeps the one that decodes to JSON, instead of stopping at the first decoder that returns anything.
+- Auto-detect finds Caesar-shifted LZString payloads and works out the shift itself.
+- New **Caesar shift** step with a configurable shift (1-25).
+- Decoded results show how sure they are: `Rule: …`, a plain label for valid JSON, or `Possibly …` for plain-text guesses.
+- **Save as rule** on any auto-detected result opens the rule form prefilled with its steps, site and sample.
+- JS function rules with a URL pattern run automatically in the Decoded tab.
+- Values wrapped in JSON quotes (a response body that is just a string) are unwrapped before decoding.
+- Manual Decode defaults to Auto detect.
+- New **Response override** in the Replay panel: edit a captured or replayed response, then **Push & reload** and the page receives your version instead of the server's for that method + URL. Overrides stay on in that tab across reloads until removed or the tab closes. Nothing is sent to the server.
+- Overridden requests show an `OVR` tag, and the Replay panel lists every active override with a button to remove each one or all of them.
+- fetch calls that match an override never reach the network, for any method. XHR calls are only overridden for GET, so an override never hides an XHR POST, PUT or DELETE that really changed data on the server. Overridden XHR GETs still go out, but the page reads the override's status, body and headers. Binary XHR responses (`arraybuffer`, `blob`) are not overridden.
+- New MCP tools `override_response` and `clear_overrides`. Setting an override is **off unless you tick *Allow response overrides***; listing and clearing always work. MCP output now marks overridden entries.
+- The Replay panel's buttons share one size, with press and keyboard-focus states.
+- The **API** filter now shows every response except page assets (images, fonts, audio, video, CSS, JavaScript, source maps) and Next.js RSC page payloads. HTML responses and responses with no content type now count as API calls, so they appear under API and can raise error toasts.
+- A rule saved with **Save as rule** now matches the URL it came from. A pattern ending in `/*` also matches the path without the trailing slash, so `api.x.com/graphql/*` matches `api.x.com/graphql`.
+- The rule form explains that a JS function rule only runs on its own when it has a URL pattern.
+
+## 7.4
+
+- Fixed a tab's captures becoming unreadable after the page logged a `BigInt`, and captures going missing when it logged a `Symbol`.
+- Fixed `/regex/g` filters (panel search and toast URL match) matching only every other request.
+- Requests the page cancelled itself (`AbortController`, `xhr.abort()`) are shown as `CANCEL` instead of `ERR`. They no longer count as errors, raise toasts or appear under failed requests.
+- Console capture is cheaper and more faithful: each logged object is walked once instead of twice, with a cap on total size, and getters are no longer run. `Date`, `RegExp`, `Map` and `Set` now show their contents instead of `{}`.
+- Saved history no longer grows without limit during one long session: once a session passes 40 MB its oldest entries are dropped.
+- NetLens no longer stores its settings in each site's `localStorage`, and removes the two keys earlier versions left there.
+- The cross-origin stylesheet fetch used by Inspect CSS now only accepts `http(s)` URLs requested from a tab.
+- Removed the Storage viewer (sessionStorage and cookies). NetLens no longer asks for the `cookies` permission.
+- Removed the built-in "Caesar(9)+LZ" decoder. A saved chain decoder that used it as a step no longer decodes.
+- Base64, Base64URL, Hex and JWT decoding now read text as UTF-8, so accented, CJK and emoji text decodes instead of being rejected or garbled.
+- Standard Base64 values are labelled `Base64` instead of `Base64URL`.
+- Manual Decode ignores surrounding whitespace in pasted values.
+- A saved chain decoder that uses a removed step now says so in the decoder list.
+- The decoder panel no longer claims JS function decoders run automatically; they run from Manual Decode only.
+- Chain decoders are now built step by step in the order they run, and a step can be used more than once (e.g. `Base64 → LZString`, or `Base64 → Base64`). Before, steps always ran in a fixed built-in order.
+- `npm test` runs the unit tests and `npm run test:mcp` the MCP server test; both run in CI on every push.
+
+## 7.3
+
+- Search now shows where it matched. A row that matches only in its body gets an "in response" or "in payload" chip, and in an open row every tab that contains the term gets a dot.
+- An open row shows a match counter (e.g. `3/12`) with previous/next buttons. Enter and Shift+Enter in the search box step through the matches, and the current one is highlighted in solid amber. The full-screen view has the same counter.
+- Matches inside collapsed JSON nodes are now found: nodes containing the term are expanded automatically.
+- Faster search on large responses: highlighting skips the hidden Raw/Pretty copy, stops at 500 matches (shown as `500+`), and is not redone on every keystroke when the query hasn't changed.
+
+## 7.2
+
+- Fetch streams (`text/event-stream`, NDJSON) are now captured. Before, a streaming response showed up empty; now the row shows `streaming · size` while it is open, and the full stream is kept when it ends.
+- New **Stream** tab on streaming requests: every event with its time offset, a summary (event count, first/last event, longest gap), and counts per event type.
+- The Stream tab works out what a stream contains. Text sent in pieces (OpenAI, Anthropic, Gemini and similar) is joined into the final output. Lists sent in batches, like search results from several suppliers, are merged into one deduplicated list with a table of when each source arrived.
+- Settings are split into General, Toasts, AI and Shortcuts tabs.
+- Minimal toolbar: under **Settings → General → Toolbar**, hide any toolbar button, the request count, the credit or the scope tabs, or turn on Minimal to hide them all at once.
+
+## 7.1
+
+- Requests appear the moment they are sent, like in DevTools, instead of a second later or only once the response arrived. Fetch calls now get a pending row too.
+- Fixed responses going missing and rows staying "pending" when a page fires several requests quickly (e.g. changing a counter fast). The panel dropped every capture for 2 seconds after each batch.
+- Repeated calls to the same endpoint: older calls are dimmed so the latest stands out, and a call that finished after a newer one is flagged with ⚠, since the page may be showing that stale response.
+- Fixed "Locate in panel" on a toast jumping to the row several times.
+- An XHR cancelled by being reopened is now shown as cancelled instead of pending forever.
+
+## 7.0
 
 - AI access (MCP): a local MCP server in `mcp/` lets AI agents in Claude Code, Cursor, Claude Desktop and similar clients list, search and read captured requests, responses, socket frames and console logs, and optionally replay requests. Enable it under **Settings → AI access (MCP)**. It is off by default, local-only and token-authenticated, and credential headers are redacted.
+- Body capture limits expanded: added 10 MB, 20 MB, and 50 MB capture options in Settings to handle large API payloads (flight search, analytics, GeoJSON, catalogs).
+- Lazy JSON tree rendering: collapsed nodes in the JSON viewer now construct DOM elements on-demand, allowing 10–50 MB JSON responses to open instantly without freezing the panel.
+- Body truncation details: truncation notices now display exact captured vs total size (e.g. `captured 5.0 MB of 8.2 MB`) to clarify whether a row hit the current limit or was captured under an older setting.
+- Decoded tab enhancements: standard JSON responses containing Unicode escape sequences (`\uXXXX`) are no longer misclassified as raw Unicode Escape documents. Decoded string values that are valid JSON automatically render as interactive JSON trees.
+- Performance safeguards: capped decoder recursion depth to 1,000 items, cached decoder checks per entry, and increased content-script ring buffer capacity to 64 MB.
 - Adds the `alarms` permission so the extension can reconnect to the MCP server after Chrome suspends its service worker.
 
 ## 6.9
